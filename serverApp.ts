@@ -60,10 +60,17 @@ const getFirebaseDbSecret = (): string =>
 let resolvedAuthSecret: string | null = null;
 let authSecretPromise: Promise<string> | null = null;
 
-const LEGACY_DEFAULT_ADMIN_PASSWORD = 'adminscm';
-const DEFAULT_ADMIN_PASSWORD = process.env.ADMIN_DEFAULT_PASSWORD || 'Admin@1990';
+const ENV_ADMIN_DEFAULT_PASSWORD = normalizeEnvString(process.env.ADMIN_DEFAULT_PASSWORD);
+const HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD =
+  Boolean(ENV_ADMIN_DEFAULT_PASSWORD) && validateSignupPassword(ENV_ADMIN_DEFAULT_PASSWORD).valid;
+const DEFAULT_ADMIN_PASSWORD = HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD
+  ? ENV_ADMIN_DEFAULT_PASSWORD
+  : 'Admin@1990';
 const DEFAULT_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbwbjXTrbFPRqVA0I-RGc1rV7K7eZ_CkgQujSBVtOtvjDCW1GJYAkxiVlXJzAB_-R_CaLA/exec';
+const CONFIGURED_DEFAULT_SCRIPT_URL =
+  (process.env.APPS_SCRIPT_URL || process.env.GOOGLE_SCRIPT_URL || '').trim() ||
+  'https://script.google.com/macros/s/AKfycbyzokpSE1LO73yKkyUSNb2oAWDohpfQb_ZHx8sBL5mICLkG--gJRxORH4DviDz5J_Tk/exec';
 const MAX_PIN_FAILED_ATTEMPTS = 5;
 const RESET_PIN_EXPIRY_MS = 15 * 60 * 1000;
 const RESET_RESEND_COOLDOWN_MS = 60 * 1000;
@@ -848,12 +855,9 @@ async function ensureAdminUserExists(): Promise<StoredAppUser> {
   const existing = await fbGet<StoredAppUser>('app_users/admin');
   if (existing && existing.id) {
     if (!existing.passwordHash) {
-      const shouldUpgradeLegacy =
-        !process.env.ADMIN_DEFAULT_PASSWORD &&
-        (!existing.password || existing.password === LEGACY_DEFAULT_ADMIN_PASSWORD);
-      const pwd = shouldUpgradeLegacy
-        ? DEFAULT_ADMIN_PASSWORD
-        : existing.password || DEFAULT_ADMIN_PASSWORD;
+      const existingValid =
+        typeof existing.password === 'string' && validateSignupPassword(existing.password).valid;
+      const pwd = existingValid ? existing.password! : DEFAULT_ADMIN_PASSWORD;
       const hash = hashPassword(pwd);
       await fbPatch('app_users/admin', {
         passwordHash: hash,
@@ -863,19 +867,8 @@ async function ensureAdminUserExists(): Promise<StoredAppUser> {
       });
       return { ...existing, passwordHash: hash, role: 'admin', status: 'active' };
     }
-    if (
-      !process.env.ADMIN_DEFAULT_PASSWORD &&
-      DEFAULT_ADMIN_PASSWORD !== LEGACY_DEFAULT_ADMIN_PASSWORD &&
-      verifyPasswordHash(LEGACY_DEFAULT_ADMIN_PASSWORD, existing.passwordHash)
-    ) {
-      const upgradedHash = hashPassword(DEFAULT_ADMIN_PASSWORD);
-      await fbPatch('app_users/admin', {
-        passwordHash: upgradedHash,
-        password: null,
-        role: 'admin',
-        status: 'active',
-      });
-      return { ...existing, passwordHash: upgradedHash, role: 'admin', status: 'active' };
+    if (existing.password) {
+      await fbPatch('app_users/admin', { password: null }).catch(() => { /* ignore */ });
     }
     return existing;
   }
@@ -904,7 +897,7 @@ async function getAppConfig(): Promise<{
   const scriptUrl =
     typeof cfg.script_url === 'string' && cfg.script_url.trim().startsWith('https://script.google.com/')
       ? cfg.script_url.trim()
-      : DEFAULT_SCRIPT_URL;
+      : CONFIGURED_DEFAULT_SCRIPT_URL;
   const envSecret = (process.env.APPS_SCRIPT_SECRET || process.env.GOOGLE_SCRIPT_SECRET || '').trim();
   const dbSecret = typeof cfg.script_secret === 'string' ? cfg.script_secret.trim() : '';
   const scriptSecret = envSecret || dbSecret;
