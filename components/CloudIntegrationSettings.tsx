@@ -111,6 +111,92 @@ function isAuthorizedRequest_(e) {
   return provided !== "" && provided === expected;
 }
 
+function getAttendanceCellStyle_(statusValue, reasonValue) {
+  var st = String(statusValue || "P").trim().toUpperCase();
+  var reason = String(reasonValue || "").trim();
+  var lowerReason = reason.toLowerCase();
+
+  // Present -> reset font color & weight back to normal
+  if (st === "P") {
+    return {
+      fontColor: "#000000",
+      fontWeight: "normal",
+      note: ""
+    };
+  }
+
+  // Medical status (M) or medical-related reason -> Orange Bold
+  if (
+    st === "M" ||
+    /\\b(mc|medical|sick|clinic|hospital|ill|fever|doctor)\\b/i.test(lowerReason)
+  ) {
+    return {
+      fontColor: "#D97706",
+      fontWeight: "bold",
+      note: reason ? ("Medical / Reason: " + reason) : "Medical Leave (M)"
+    };
+  }
+
+  // Exempt / Official Duty / Approved Leave -> Blue Bold
+  if (
+    st === "E" ||
+    /\\b(exempt|approved|official|duty|leave|permission|excused|competition|represent|event|conference)\\b/i.test(lowerReason)
+  ) {
+    return {
+      fontColor: "#2563EB",
+      fontWeight: "bold",
+      note: reason ? ("Exempt / Excused: " + reason) : "Exempt / Approved Leave (E)"
+    };
+  }
+
+  // Late / Tardy -> Purple Bold
+  if (
+    st === "L" ||
+    /\\b(late|tardy|delay)\\b/i.test(lowerReason)
+  ) {
+    return {
+      fontColor: "#7C3AED",
+      fontWeight: "bold",
+      note: reason ? ("Late: " + reason) : "Late"
+    };
+  }
+
+  // Any other custom reason (distinct from generic unexcused absent) -> Teal Bold
+  var isGenericAbsentReason =
+    !reason ||
+    lowerReason === "absent" ||
+    lowerReason === "unexcused" ||
+    lowerReason === "did not scan" ||
+    lowerReason === "bulk update" ||
+    lowerReason === "lecturer override";
+
+  if (!isGenericAbsentReason) {
+    return {
+      fontColor: "#0D9488",
+      fontWeight: "bold",
+      note: "Other Reason: " + reason
+    };
+  }
+
+  // Standard / Unexcused Absent -> RED Bold
+  return {
+    fontColor: "#FF0000",
+    fontWeight: "bold",
+    note: (reason && lowerReason !== "absent") ? ("Absent: " + reason) : ""
+  };
+}
+
+function applyAttendanceCellStyle_(cell, statusValue, reasonValue) {
+  var style = getAttendanceCellStyle_(statusValue, reasonValue);
+  cell.setFontColor(style.fontColor);
+  cell.setFontWeight(style.fontWeight);
+  if (style.note) {
+    cell.setNote(style.note);
+  } else {
+    cell.clearNote();
+  }
+}
+
 function doGet(e) {
   try {
     if (!isAuthorizedRequest_(e)) {
@@ -380,7 +466,8 @@ function doPost(e) {
 
       var weekHeaders = sheet.getRange(3, WEEK_START_COL, 1, WEEK_COUNT).getValues()[0];
       var targetWeek = String(record["Week"] || "W1").toUpperCase().trim();
-      var statusValue = record["Status"] || record["[Status Here]"] || record[targetWeek] || "P";
+      var statusValue = String(record["Status"] || record["[Status Here]"] || record[targetWeek] || "P").trim().toUpperCase();
+      var reasonValue = String(record["Reason"] || record["absenceReason"] || "").trim();
 
       // Resolve target week column in D3:Q3 (cols 4..17)
       var weekCol = -1;
@@ -445,8 +532,10 @@ function doPost(e) {
         if (studentId) sheet.getRange(studentRow, ID_COL).setValue(studentId);
       }
 
-      // Record attendance status into the selected week cell (e.g. J4+ for W7)
-      sheet.getRange(studentRow, weekCol).setValue(statusValue);
+      // Record attendance status and apply color-coded bold formatting into the selected week cell
+      var targetCell = sheet.getRange(studentRow, weekCol);
+      targetCell.setValue(statusValue);
+      applyAttendanceCellStyle_(targetCell, statusValue, reasonValue);
     }
     
     return ContentService.createTextOutput(JSON.stringify({success:true})).setMimeType(ContentService.MimeType.JSON);
@@ -527,6 +616,40 @@ function authorizeMail() {
                   <p className="text-[10px] text-amber-800 leading-relaxed font-bold uppercase">
                       Sheet Sync &amp; Lecturer Ownership: Reads Course Name (B1), optional Lecturer Username/Email (B2), Roster (B4:C), and Weeks W1–W14 (recording to {selectedWeek}). Put a lecturer&apos;s username or email in cell B2 (and re-deploy Apps Script as Web App: Anyone) to lock tabs to their specific account.
                   </p>
+              </div>
+              <div className="p-4 bg-gray-50 rounded-2xl border border-gray-200 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h5 className="text-[10px] font-bold text-gray-700 uppercase tracking-widest">
+                          Google Sheet Cell Font Formatting (Auto-Applied on Sync)
+                      </h5>
+                      <span className="text-[9px] font-bold text-gray-400 uppercase">Re-copy &amp; deploy script to enable</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[10px]">
+                      <div className="bg-white border border-gray-200 rounded-xl px-2.5 py-1.5 flex items-center gap-2">
+                          <span className="font-mono font-bold text-[#FF0000]">A</span>
+                          <span className="font-bold text-gray-700">Absent (Red Bold)</span>
+                      </div>
+                      <div className="bg-white border border-gray-200 rounded-xl px-2.5 py-1.5 flex items-center gap-2">
+                          <span className="font-mono font-bold text-[#D97706]">M</span>
+                          <span className="font-bold text-gray-700">Medical (Orange Bold)</span>
+                      </div>
+                      <div className="bg-white border border-gray-200 rounded-xl px-2.5 py-1.5 flex items-center gap-2">
+                          <span className="font-mono font-bold text-[#2563EB]">E</span>
+                          <span className="font-bold text-gray-700">Approved / Exempt (Blue Bold)</span>
+                      </div>
+                      <div className="bg-white border border-gray-200 rounded-xl px-2.5 py-1.5 flex items-center gap-2">
+                          <span className="font-mono font-bold text-[#7C3AED]">L</span>
+                          <span className="font-bold text-gray-700">Late (Purple Bold)</span>
+                      </div>
+                      <div className="bg-white border border-gray-200 rounded-xl px-2.5 py-1.5 flex items-center gap-2">
+                          <span className="font-mono font-bold text-[#0D9488]">A*</span>
+                          <span className="font-bold text-gray-700">Other Reason (Teal Bold)</span>
+                      </div>
+                      <div className="bg-white border border-gray-200 rounded-xl px-2.5 py-1.5 flex items-center gap-2">
+                          <span className="font-mono font-normal text-gray-900">P</span>
+                          <span className="font-semibold text-gray-600">Present (Normal)</span>
+                      </div>
+                  </div>
               </div>
               <div>
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1 ml-1">Apps Script URL</label>

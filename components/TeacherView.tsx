@@ -53,6 +53,7 @@ import {
   type ExtendedScreenInfo,
   type ScreenDetailsLike,
 } from '../utils/classroomWindow';
+import { classifyAttendanceStyle } from '../utils/attendanceReasonStyle';
 
 interface TeacherViewProps {
   attendanceList: Student[];
@@ -115,7 +116,7 @@ interface TeacherViewProps {
     name: string;
     courseName: string;
     week: string;
-    status: 'P' | 'A';
+    status: 'P' | 'A' | 'M' | 'E';
     absenceReason?: string;
   }) => Promise<{ success: boolean; message?: string }>;
   onDeleteHistoryItem?: (timestamp: number, studentId: string) => void;
@@ -1626,14 +1627,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     }
   };
 
-  const getStatusBadge = (status: string) => {
-    const s = status.toUpperCase();
-    if (s === 'P') return <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-green-100 text-green-800 border border-green-200">PRESENT</span>;
-    if (s === 'A') return <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-red-100 text-red-800 border border-red-200">ABSENT</span>;
-    if (s === 'M') return <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-100 text-amber-800 border border-amber-200">MEDICAL</span>;
-    if (s === 'E') return <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">EXEMPT</span>;
-    if (s === 'UNSCANNED') return <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-50 text-amber-700 border border-amber-300">NOT SCANNED</span>;
-    return <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-yellow-100 text-yellow-800 border border-yellow-200">{s}</span>;
+  const getStatusBadge = (status: string, absenceReason?: string) => {
+    const spec = classifyAttendanceStyle(status, absenceReason);
+    return (
+      <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full ${spec.badgeClass}`}>
+        {spec.label}
+      </span>
+    );
   };
 
   const buildCurrentSyncPayload = useCallback(
@@ -3316,14 +3316,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                             {WEEKS.map((w) => {
                               const cell = row.weeks[w];
                               const st = cell?.status || '';
-                              const cellStyle =
-                                st === 'P'
-                                  ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                                  : st === 'A'
-                                    ? 'bg-red-50 text-red-700 hover:bg-red-100'
-                                    : st
-                                      ? 'bg-amber-50 text-amber-700 hover:bg-amber-100'
-                                      : 'text-gray-300 hover:bg-gray-100 hover:text-gray-600';
+                              const cellStyle = st
+                                ? classifyAttendanceStyle(st, cell?.absenceReason).matrixCellClass
+                                : 'text-gray-300 hover:bg-gray-100 hover:text-gray-600';
                               return (
                                 <td key={w} className="p-1 text-center">
                                   <button
@@ -3415,7 +3410,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                             </div>
                                         </div>
                                         <div className="flex items-center gap-1.5 shrink-0">
-                                            {getStatusBadge(s.status)}
+                                            {getStatusBadge(s.status, s.absenceReason)}
                                             <div className="flex items-center gap-1 ml-1 pl-1.5 border-l border-gray-200">
                                               <button
                                                 type="button"
@@ -3512,10 +3507,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                             </div>
                                         </div>
                                         <div className="flex flex-col items-end gap-1 shrink-0">
-                                            {getStatusBadge(s.status)}
+                                            {getStatusBadge(s.status, s.absenceReason)}
                                             <button onClick={(e) => { e.stopPropagation(); handleDeleteHistoryItem(s.timestamp, s.studentId); }} className="text-gray-300 hover:text-red-500 transition-colors p-1"><TrashIcon className="w-3.5 h-3.5" /></button>
                                         </div>
                                     </div>
+                                    {s.absenceReason && (
+                                      <p className="text-[10px] font-bold text-gray-500 italic truncate pl-14" title={s.absenceReason}>
+                                        Note: &ldquo;{s.absenceReason}&rdquo;
+                                      </p>
+                                    )}
                                 </li>
                             ))}
                         </ul>
@@ -4221,8 +4221,24 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                     <p className="text-xs font-bold text-gray-400 uppercase tracking-widest">Action: Set to {confirmation.action === 'P' ? 'Present' : 'Absent'}</p>
                 </div>
                 {confirmation.action === 'A' && (
-                    <div className="mb-6">
+                    <div className="mb-6 space-y-2">
                         <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1 ml-1">Reason for Absence</label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {['Unexcused', 'Did not scan', 'Late', 'Medical Certificate', 'Approved Leave'].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setConfirmation({ ...confirmation, reason: preset })}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                                confirmation.reason === preset
+                                  ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
+                                  : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
                         <input type="text" value={confirmation.reason || ''} onChange={(e) => setConfirmation({...confirmation, reason: e.target.value})} className="w-full border-2 border-gray-50 bg-gray-50/50 rounded-2xl p-4 text-xs font-bold outline-none focus:bg-white focus:border-brand-primary" placeholder="Reason (Optional)" />
                     </div>
                 )}
@@ -4669,10 +4685,28 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
               {courseName ? ` · ${courseName}` : ''}
             </p>
             <div className="space-y-4">
-              <div>
-                <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1">
                   Absence / Excuse Note (Optional)
                 </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {['Unexcused', 'Did not scan', 'Late', 'Medical Certificate', 'Approved Leave'].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setEditingMatrixCell((prev) => (prev ? { ...prev, reason: preset } : null))
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                        editingMatrixCell.reason === preset
+                          ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
+                          : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
                 <input
                   type="text"
                   value={editingMatrixCell.reason}
@@ -4710,7 +4744,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   }}
                   className="px-4 py-3 rounded-xl font-bold text-xs uppercase tracking-wider bg-emerald-600 text-white hover:bg-emerald-700 transition-all disabled:opacity-50"
                 >
-                  Mark Present (P)
+                  Present (P)
                 </button>
                 <button
                   type="button"
@@ -4739,7 +4773,65 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   }}
                   className="px-4 py-3 rounded-xl font-bold text-xs uppercase tracking-wider bg-red-600 text-white hover:bg-red-700 transition-all disabled:opacity-50"
                 >
-                  Mark Absent (A)
+                  Absent (A)
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingMatrixCell}
+                  onClick={async () => {
+                    if (!onUpdateMatrixCell) return;
+                    setIsSavingMatrixCell(true);
+                    try {
+                      const res = await onUpdateMatrixCell({
+                        studentId: editingMatrixCell.studentId,
+                        name: editingMatrixCell.name,
+                        courseName: courseName || 'General Session',
+                        week: editingMatrixCell.week,
+                        status: 'M',
+                        absenceReason: editingMatrixCell.reason || 'Medical Certificate',
+                      });
+                      if (res.success) {
+                        showToast('success', `Marked ${editingMatrixCell.studentId} Medical (${editingMatrixCell.week}).`);
+                        setEditingMatrixCell(null);
+                      } else {
+                        showToast('error', res.message || 'Failed to update week record.');
+                      }
+                    } finally {
+                      setIsSavingMatrixCell(false);
+                    }
+                  }}
+                  className="px-4 py-3 rounded-xl font-bold text-xs uppercase tracking-wider bg-amber-600 text-white hover:bg-amber-700 transition-all disabled:opacity-50"
+                >
+                  Medical (M)
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingMatrixCell}
+                  onClick={async () => {
+                    if (!onUpdateMatrixCell) return;
+                    setIsSavingMatrixCell(true);
+                    try {
+                      const res = await onUpdateMatrixCell({
+                        studentId: editingMatrixCell.studentId,
+                        name: editingMatrixCell.name,
+                        courseName: courseName || 'General Session',
+                        week: editingMatrixCell.week,
+                        status: 'E',
+                        absenceReason: editingMatrixCell.reason || 'Approved Leave',
+                      });
+                      if (res.success) {
+                        showToast('success', `Marked ${editingMatrixCell.studentId} Exempt (${editingMatrixCell.week}).`);
+                        setEditingMatrixCell(null);
+                      } else {
+                        showToast('error', res.message || 'Failed to update week record.');
+                      }
+                    } finally {
+                      setIsSavingMatrixCell(false);
+                    }
+                  }}
+                  className="px-4 py-3 rounded-xl font-bold text-xs uppercase tracking-wider bg-blue-600 text-white hover:bg-blue-700 transition-all disabled:opacity-50"
+                >
+                  Exempt (E)
                 </button>
               </div>
               <button

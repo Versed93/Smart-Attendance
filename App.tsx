@@ -2465,7 +2465,7 @@ const MainApp: React.FC = () => {
     name: string;
     courseName: string;
     week: string;
-    status: 'P' | 'A';
+    status: 'P' | 'A' | 'M' | 'E';
     absenceReason?: string;
   }): Promise<{ success: boolean; message?: string }> => {
     if (isDemoMode) {
