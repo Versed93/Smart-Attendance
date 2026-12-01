@@ -450,4 +450,181 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(throttled.status).toBe(429);
     expect(throttled.body.code).toBe('RATE_LIMITED');
   });
+
+  it('enforces RBAC course isolation, admin-only config routes, and secret scrubbing', async () => {
+    const app = createApiApp();
+    const { cookieHeader: adminCookie } = await setupAdminAndGetCookie(app);
+
+    // Seed two lecturers and separate courses
+    const lectSignup1 = await request(app)
+      .post('/api/auth/signup')
+      .send({ username: 'lect_a', email: 'lect_a@uts.edu.my', password: 'StrongPassword!123' });
+    expect(lectSignup1.status).toBe(200);
+
+    const lectSignup2 = await request(app)
+      .post('/api/auth/signup')
+      .send({ username: 'lect_b', email: 'lect_b@uts.edu.my', password: 'StrongPassword!123' });
+    expect(lectSignup2.status).toBe(200);
+
+    // Admin inspects pending users, approves lect_a and lect_b, gets returned PINs (no email provider in mock)
+    const adminSync = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Cookie', adminCookie);
+    expect(adminSync.status).toBe(200);
+    const users = adminSync.body.users as Array<{ id: string; username: string }>;
+    const lectA = users.find((u) => u.username === 'lect_a')!;
+    const lectB = users.find((u) => u.username === 'lect_b')!;
+
+    const approveA = await request(app)
+      .post(`/api/admin/users/${lectA.id}/activate`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({});
+    expect(approveA.status).toBe(200);
+    const pinA = String(approveA.body.pin);
+
+    const approveB = await request(app)
+      .post(`/api/admin/users/${lectB.id}/activate`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({});
+    expect(approveB.status).toBe(200);
+    const pinB = String(approveB.body.pin);
+
+    // Lecturers activate with PIN and sign in
+    const actA = await request(app)
+      .post('/api/auth/activate')
+      .send({ usernameOrEmail: 'lect_a', pin: pinA });
+    expect(actA.status).toBe(200);
+
+    const actB = await request(app)
+      .post('/api/auth/activate')
+      .send({ usernameOrEmail: 'lect_b', pin: pinB });
+    expect(actB.status).toBe(200);
+
+    const loginA = await request(app)
+      .post('/api/auth/login')
+      .send({ usernameOrEmail: 'lect_a', password: 'StrongPassword!123' });
+    expect(loginA.status).toBe(200);
+    const tokenA = String(loginA.body.token);
+
+    const loginB = await request(app)
+      .post('/api/auth/login')
+      .send({ usernameOrEmail: 'lect_b', password: 'StrongPassword!123' });
+    expect(loginB.status).toBe(200);
+    const tokenB = String(loginB.body.token);
+
+    // Each lecturer creates their own course
+    const createCourseA = await request(app)
+      .post('/api/courses')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ courseName: 'MATH201 CALCULUS', selectedWeek: 'W1', students: [{ id: 'S1001', name: 'ZACK' }] });
+    expect(createCourseA.status).toBe(200);
+    const courseAId = String(createCourseA.body.course.id);
+
+    const createCourseB = await request(app)
+      .post('/api/courses')
+      .set('Authorization', `Bearer ${tokenB}`)
+      .send({ courseName: 'PHYS202 OPTICS', selectedWeek: 'W1', students: [{ id: 'S2002', name: 'NORA' }] });
+    expect(createCourseB.status).toBe(200);
+    const courseBId = String(createCourseB.body.course.id);
+
+    // Lecturer A must NOT access Lecturer B's course roster, QR issuance, or admin config
+    const crossRoster = await request(app)
+      .get(`/api/student/roster?courseId=${encodeURIComponent(courseBId)}&course=PHYS202%20OPTICS`)
+      .set('Authorization', `Bearer ${tokenA}`);
+    expect(crossRoster.status).toBe(403);
+
+    const crossQr = await request(app)
+      .post('/api/qr/token')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ courseName: 'PHYS202 OPTICS', courseId: courseBId, week: 'W1' });
+    expect(crossQr.status).toBe(403);
+
+    const lectAdminConfig = await request(app)
+      .patch('/api/admin/config')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ integrationType: 'airtable' });
+    expect(lectAdminConfig.status).toBe(403);
+
+    // Lecturer A sync should only include courseA (not courseB) and must omit admin secrets
+    const syncA = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${tokenA}`);
+    expect(syncA.status).toBe(200);
+    const visibleIds = (syncA.body.courses as Array<{ id: string }>).map((c) => c.id);
+    expect(visibleIds).toContain(courseAId);
+    expect(visibleIds).not.toContain(courseBId);
+    expect(syncA.body.config.scriptSecret).toBe('');
+    expect(syncA.body.config.databaseUrl).toBe('');
+    expect(syncA.body.config.adminEmail).toBe('');
+  });
+
+  it('rejects invalid manual attendance statuses and revokes sessions when admin resets user password', async () => {
+    const app = createApiApp();
+    const { cookieHeader: adminCookie } = await setupAdminAndGetCookie(app);
+
+    await request(app)
+      .post('/api/auth/signup')
+      .send({ username: 'lect_c', email: 'lect_c@uts.edu.my', password: 'StrongPassword!123' });
+
+    const syncRes = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+    const lectC = (syncRes.body.users as Array<{ id: string; username: string }>).find((u) => u.username === 'lect_c')!;
+
+    const approveC = await request(app)
+      .post(`/api/admin/users/${lectC.id}/activate`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({});
+    expect(approveC.status).toBe(200);
+    const actC = await request(app).post('/api/auth/activate').send({ usernameOrEmail: 'lect_c', pin: String(approveC.body.pin) });
+    expect(actC.status).toBe(200);
+
+    const loginC = await request(app)
+      .post('/api/auth/login')
+      .send({ usernameOrEmail: 'lect_c', password: 'StrongPassword!123' });
+    expect(loginC.status).toBe(200);
+    const tokenC = String(loginC.body.token);
+
+    // Create course owned by lect_c
+    const courseRes = await request(app)
+      .post('/api/courses')
+      .set('Authorization', `Bearer ${tokenC}`)
+      .send({ courseName: 'BIO101 GENETICS', selectedWeek: 'W1', students: [{ id: 'B101', name: 'MAYA' }] });
+    expect(courseRes.status).toBe(200);
+
+    // Invalid attendance status code rejected
+    const badStatus = await request(app)
+      .post('/api/attendance/manual')
+      .set('Authorization', `Bearer ${tokenC}`)
+      .send({
+        name: 'MAYA',
+        studentId: 'B101',
+        status: 'HACKED',
+        courseName: 'BIO101 GENETICS',
+        courseId: courseRes.body.course.id,
+        week: 'W1',
+      });
+    expect(badStatus.status).toBe(400);
+
+    // Admin password reset enforces strong password & revokes old tokenC
+    const weakReset = await request(app)
+      .post(`/api/admin/users/${lectC.id}/reset-password`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({ newPassword: '1234' });
+    expect(weakReset.status).toBe(400);
+
+    const strongReset = await request(app)
+      .post(`/api/admin/users/${lectC.id}/reset-password`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({ newPassword: 'NewStrongPassword!456' });
+    expect(strongReset.status).toBe(200);
+
+    const oldTokenCheck = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${tokenC}`);
+    expect(oldTokenCheck.status).toBe(401);
+  });
 });
