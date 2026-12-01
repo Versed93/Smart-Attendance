@@ -17,6 +17,7 @@ import type {
 } from './types';
 import type { PreRegisteredStudent } from './studentList';
 import { createDemoSandboxSnapshot, type DemoSandboxSnapshot } from './utils/demoSandbox';
+import { getOrCreateStudentDeviceNonce, scrubQrUrlFromAddressBar } from './utils/qrSecurity';
 
 type View = 'teacher' | 'student';
 type IntegrationType = 'google_sheets' | 'airtable' | 'firebase';
@@ -108,6 +109,12 @@ const MainApp: React.FC = () => {
   );
   const [demoNotice, setDemoNotice] = useState<string>('');
   const demoPinRef = useRef<string>('4829');
+
+  useEffect(() => {
+    if (token || qrSigParam) {
+      scrubQrUrlFromAddressBar();
+    }
+  }, [token, qrSigParam]);
   const demoSheetTabsRef = useRef<SheetTabCandidate[]>(initialDemoSnapshot?.sheetTabs || []);
   const demoLiveByCourseRef = useRef<Record<string, Student[]>>(
     initialDemoSnapshot
@@ -2078,6 +2085,9 @@ const MainApp: React.FC = () => {
     week: string;
     requirePin?: boolean;
     rotatePin?: boolean;
+    geoLat?: number;
+    geoLng?: number;
+    geoRad?: number;
   }): Promise<{
     success: boolean;
     qrToken?: string;
@@ -2220,6 +2230,7 @@ const MainApp: React.FC = () => {
             week: targetWeek,
             checkinToken,
             pin,
+            deviceNonce: getOrCreateStudentDeviceNonce(),
           }),
         });
         const data = await res.json();

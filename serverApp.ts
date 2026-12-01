@@ -17,6 +17,7 @@ import type {
 } from './types.ts';
 import { PRE_REGISTERED_STUDENTS, type PreRegisteredStudent } from './studentList.ts';
 import { validateSignupPassword } from './utils/passwordPolicy.ts';
+import { detectSharedPlatformFromMetadata } from './utils/qrSecurity.ts';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ACTIVATION_PIN_EXPIRY_MS = 24 * 60 * 60 * 1000;
@@ -399,8 +400,15 @@ async function verifyPinChallengeToken(token: string): Promise<PinChallengePaylo
   }
 }
 
-const QR_TOKEN_VALIDITY_MS = 15 * 1000;
+const QR_TOKEN_VALIDITY_MS = 10 * 1000;
 const CHECKIN_GRANT_VALIDITY_MS = 2 * 60 * 1000;
+
+function computeClientDeviceHash(deviceNonce: unknown, userAgent: unknown): string {
+  const cleanNonce = typeof deviceNonce === 'string' ? deviceNonce.trim() : '';
+  if (!cleanNonce || cleanNonce.length < 16) return '';
+  const ua = typeof userAgent === 'string' ? userAgent.trim() : '';
+  return crypto.createHash('sha256').update(`${cleanNonce}|${ua}`).digest('hex').slice(0, 32);
+}
 
 interface QrTokenPayload {
   v: 1;
@@ -411,6 +419,9 @@ interface QrTokenPayload {
   week: string;
   sessionKey: string;
   pinRequired: boolean;
+  geoLat?: number;
+  geoLng?: number;
+  geoRad?: number;
 }
 
 interface CheckinGrantPayload {
@@ -423,6 +434,7 @@ interface CheckinGrantPayload {
   week: string;
   sessionKey: string;
   pinRequired: boolean;
+  deviceHash?: string;
 }
 
 interface ClassroomPinConfig {
@@ -2602,6 +2614,15 @@ export function createApiApp(): express.Express {
         updatedBy: auth.username,
       });
 
+      const rawGeoLat = Number(req.body?.geoLat);
+      const rawGeoLng = Number(req.body?.geoLng);
+      const rawGeoRad = Number(req.body?.geoRad);
+      const hasValidGeo =
+        Number.isFinite(rawGeoLat) &&
+        Number.isFinite(rawGeoLng) &&
+        Math.abs(rawGeoLat) <= 90 &&
+        Math.abs(rawGeoLng) <= 180;
+
       const iat = Date.now();
       pruneUsedScanNonces(iat);
       const exp = iat + QR_TOKEN_VALIDITY_MS;
@@ -2614,6 +2635,13 @@ export function createApiApp(): express.Express {
         week,
         sessionKey,
         pinRequired: pinConfig.enabled,
+        ...(hasValidGeo
+          ? {
+              geoLat: Number(rawGeoLat.toFixed(6)),
+              geoLng: Number(rawGeoLng.toFixed(6)),
+              geoRad: Number.isFinite(rawGeoRad) && rawGeoRad > 0 ? Math.min(rawGeoRad, 1000) : 150,
+            }
+          : {}),
       });
 
       res.json({
@@ -2632,6 +2660,28 @@ export function createApiApp(): express.Express {
 
   app.post('/api/qr/verify', async (req: Request, res: Response) => {
     try {
+      const platformCheck = detectSharedPlatformFromMetadata({
+        userAgent: String(req.headers['user-agent'] || ''),
+        referer: String(req.headers.referer || req.headers.referrer || ''),
+      });
+      if (platformCheck.blocked) {
+        res.status(403).json({
+          success: false,
+          code: 'QR_SHARED_PLATFORM_BLOCKED',
+          message: platformCheck.reason || 'QR access blocked on shared messaging or social platforms.',
+        });
+        return;
+      }
+
+      if (req.body?.platformBlockedReason) {
+        res.status(403).json({
+          success: false,
+          code: 'QR_SECURITY_BLOCKED',
+          message: String(req.body.platformBlockedReason),
+        });
+        return;
+      }
+
       const sig = String(req.body?.sig || '').trim();
       if (!sig) {
         res.status(403).json({
@@ -2657,13 +2707,14 @@ export function createApiApp(): express.Express {
         res.status(410).json({
           success: false,
           code: 'QR_EXPIRED',
-          message: 'QR Code expired (15s limit). Scan the newest live code in class.',
+          message: 'QR Code expired (10s live limit). Photos or shared codes cannot be used—scan the newest live QR in class.',
         });
         return;
       }
 
       const latestPinConfig = await readPinConfig(payload.sessionKey);
       const pinRequired = latestPinConfig ? latestPinConfig.enabled : payload.pinRequired;
+      const deviceHash = computeClientDeviceHash(req.body?.deviceNonce, req.headers['user-agent']);
 
       const grantExp = now + CHECKIN_GRANT_VALIDITY_MS;
       const checkinToken = await signCheckinGrant({
@@ -2676,7 +2727,17 @@ export function createApiApp(): express.Express {
         week: payload.week,
         sessionKey: payload.sessionKey,
         pinRequired,
+        ...(deviceHash ? { deviceHash } : {}),
       });
+
+      const signedGeo =
+        typeof payload.geoLat === 'number' && typeof payload.geoLng === 'number'
+          ? {
+              lat: payload.geoLat,
+              lng: payload.geoLng,
+              radius: typeof payload.geoRad === 'number' && payload.geoRad > 0 ? payload.geoRad : 150,
+            }
+          : undefined;
 
       res.json({
         success: true,
@@ -2686,6 +2747,7 @@ export function createApiApp(): express.Express {
         courseName: payload.courseName,
         courseId: payload.courseId,
         week: payload.week,
+        ...(signedGeo ? { geoConstraints: signedGeo } : {}),
       });
     } catch {
       res.status(500).json({ success: false, message: 'Could not verify QR code. Please try again.' });
@@ -2726,6 +2788,19 @@ export function createApiApp(): express.Express {
       const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
       let verifiedGrant: CheckinGrantPayload | null = null;
       if (!kioskAuth) {
+        const platformCheck = detectSharedPlatformFromMetadata({
+          userAgent: String(req.headers['user-agent'] || ''),
+          referer: String(req.headers.referer || req.headers.referrer || ''),
+        });
+        if (platformCheck.blocked) {
+          res.status(403).json({
+            success: false,
+            code: 'QR_SHARED_PLATFORM_BLOCKED',
+            message: platformCheck.reason || 'QR check-in blocked on shared messaging or social platforms.',
+          });
+          return;
+        }
+
         const checkinToken = String(req.body?.checkinToken || '').trim();
         verifiedGrant = await verifyCheckinGrant(checkinToken);
         if (!verifiedGrant) {
@@ -2735,6 +2810,21 @@ export function createApiApp(): express.Express {
             message: 'QR verification expired. Please scan the live QR code again.',
           });
           return;
+        }
+
+        if (verifiedGrant.deviceHash) {
+          const requestDeviceHash = computeClientDeviceHash(
+            req.body?.deviceNonce,
+            req.headers['user-agent']
+          );
+          if (!requestDeviceHash || !timingSafeStringEqual(requestDeviceHash, verifiedGrant.deviceHash)) {
+            res.status(403).json({
+              success: false,
+              code: 'QR_DEVICE_MISMATCH',
+              message: 'QR check-in blocked: this verification token was shared from another device or platform.',
+            });
+            return;
+          }
         }
 
         const now = Date.now();

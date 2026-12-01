@@ -127,7 +127,8 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
   return (
     <div
       ref={containerRef}
-      className="fixed inset-0 h-[100dvh] w-screen overflow-hidden bg-gray-900/95 backdrop-blur-lg z-[100] flex flex-col justify-between px-3 py-2.5 sm:px-6 sm:py-4 select-none animate-in fade-in duration-300"
+      onContextMenu={(e) => e.preventDefault()}
+      className="fixed inset-0 h-[100dvh] w-screen overflow-hidden bg-gray-900/95 backdrop-blur-lg z-[100] flex flex-col justify-between px-3 py-2.5 sm:px-6 sm:py-4 select-none print:hidden animate-in fade-in duration-300"
     >
       <div className="fixed top-3 right-3 sm:top-5 sm:right-5 z-20 flex items-center gap-2">
         {onToggleFullscreen && typeof document !== 'undefined' && document.fullscreenEnabled && (
@@ -282,13 +283,15 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
           className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden px-2"
         >
           <div
-            className="bg-white shadow-2xl aspect-square flex items-center justify-center relative border-brand-primary/10 shrink-0 transition-[width,height] duration-150"
+            onContextMenu={(e) => e.preventDefault()}
+            className="bg-white shadow-2xl aspect-square flex items-center justify-center relative border-brand-primary/10 shrink-0 transition-[width,height] duration-150 select-none"
             style={{
               width: `${qrCardSize}px`,
               height: `${qrCardSize}px`,
               padding: `${qrPadding}px`,
               borderRadius: `${qrBorderRadius}px`,
               borderWidth: `${qrBorderWidth}px`,
+              WebkitTouchCallout: 'none',
             }}
           >
             {geoPending ? (
@@ -299,7 +302,9 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
             ) : (
               <canvas
                 ref={canvasRef}
-                className="!w-full !h-full"
+                draggable={false}
+                onContextMenu={(e) => e.preventDefault()}
+                className="!w-full !h-full pointer-events-none select-none"
                 style={{ borderRadius: `${qrInnerRadius}px` }}
               />
             )}
@@ -421,14 +426,14 @@ export const StandaloneClassroomView: React.FC = () => {
     const refreshFallbackTokenIfNeeded = async () => {
       const tokenAge = Date.now() - (syncState.qrTokenIat || 0);
       const fallbackAge = Date.now() - (fallbackToken.qrTokenIat || 0);
-      if (syncState.qrToken && tokenAge < 7000) return;
-      if (fallbackToken.qrToken && fallbackAge < 5000) return;
+      if (syncState.qrToken && tokenAge < 4000) return;
+      if (fallbackToken.qrToken && fallbackAge < 3000) return;
       if (new URLSearchParams(window.location.search).get('demo') === '1') {
         const now = Date.now();
         setFallbackToken({
           qrToken: `demo_qr_${now}`,
           qrTokenIat: now,
-          qrTokenExpiresAt: now + 15000,
+          qrTokenExpiresAt: now + 10000,
           pinRequired: Boolean(syncState.pinRequired),
           classroomPin: syncState.classroomPin || '4829',
         });
@@ -437,6 +442,7 @@ export const StandaloneClassroomView: React.FC = () => {
       const authToken = localStorage.getItem('attendance-auth-token-v1') || '';
       if (!authToken) return;
       try {
+        const hasGeo = Boolean(syncState.isGeoEnabled && syncState.teacherLocation);
         const res = await fetch('/api/qr/token', {
           method: 'POST',
           headers: {
@@ -448,6 +454,13 @@ export const StandaloneClassroomView: React.FC = () => {
             courseId: syncState.courseId || '',
             week: syncState.selectedWeek || 'W1',
             requirePin: syncState.pinRequired,
+            ...(hasGeo && syncState.teacherLocation
+              ? {
+                  geoLat: syncState.teacherLocation.lat,
+                  geoLng: syncState.teacherLocation.lng,
+                  geoRad: 150,
+                }
+              : {}),
           }),
         });
         const data = await res.json();

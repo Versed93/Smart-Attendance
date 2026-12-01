@@ -30,6 +30,102 @@ function validateSignupPassword(password) {
   };
 }
 
+// utils/qrSecurity.ts
+var QR_SECURITY_BLOCK_DURATION_MS = 120 * 1e3;
+var SHARED_UA_RULES = [
+  { pattern: /\bwhatsapp\b/i, platform: "WhatsApp" },
+  { pattern: /\btelegram\b/i, platform: "Telegram" },
+  { pattern: /\b(?:fban|fbav|fb_iab|fb4a|fbsv)\b/i, platform: "Facebook" },
+  { pattern: /\b(?:messenger|orca)\b/i, platform: "Messenger" },
+  { pattern: /\binstagram\b/i, platform: "Instagram" },
+  { pattern: /\b(?:tiktok|bytedancewebview|musical_ly|trill)\b/i, platform: "TikTok" },
+  { pattern: /\bsnapchat\b/i, platform: "Snapchat" },
+  { pattern: /\bline\//i, platform: "LINE" },
+  { pattern: /\b(?:micromessenger|wechat)\b/i, platform: "WeChat" },
+  { pattern: /\b(?:twitter|twitterandroid)\b/i, platform: "X (Twitter)" },
+  { pattern: /\bdiscord\b/i, platform: "Discord" },
+  { pattern: /\bslack\b/i, platform: "Slack" },
+  { pattern: /\bteams\//i, platform: "Microsoft Teams" },
+  { pattern: /\blinkedinapp\b/i, platform: "LinkedIn" },
+  { pattern: /\bpinterest\b/i, platform: "Pinterest" },
+  { pattern: /\bviber\b/i, platform: "Viber" },
+  { pattern: /\bkakaotalk\b/i, platform: "KakaoTalk" },
+  { pattern: /\bqq\//i, platform: "QQ" }
+];
+var SHARED_HOST_RULES = [
+  { pattern: /(^|\.)wa\.me$|(^|\.)whatsapp\.com$/i, platform: "WhatsApp" },
+  { pattern: /(^|\.)t\.me$|(^|\.)telegram\.org$|(^|\.)telegram\.me$/i, platform: "Telegram" },
+  { pattern: /(^|\.)instagram\.com$/i, platform: "Instagram" },
+  { pattern: /(^|\.)facebook\.com$|(^|\.)fb\.com$|(^|\.)fb\.me$/i, platform: "Facebook" },
+  { pattern: /(^|\.)m\.me$|(^|\.)messenger\.com$/i, platform: "Messenger" },
+  { pattern: /(^|\.)discord\.com$|(^|\.)discordapp\.com$/i, platform: "Discord" },
+  { pattern: /(^|\.)slack\.com$/i, platform: "Slack" },
+  { pattern: /(^|\.)teams\.microsoft\.com$/i, platform: "Microsoft Teams" },
+  { pattern: /(^|\.)mail\.google\.com$|(^|\.)outlook\.live\.com$|(^|\.)outlook\.office\.com$/i, platform: "Email" },
+  { pattern: /(^|\.)line\.me$/i, platform: "LINE" },
+  { pattern: /(^|\.)wechat\.com$/i, platform: "WeChat" },
+  { pattern: /(^|\.)snapchat\.com$/i, platform: "Snapchat" },
+  { pattern: /(^|\.)tiktok\.com$/i, platform: "TikTok" },
+  { pattern: /(^|\.)x\.com$|(^|\.)t\.co$|(^|\.)twitter\.com$/i, platform: "X (Twitter)" },
+  { pattern: /(^|\.)reddit\.com$/i, platform: "Reddit" },
+  { pattern: /(^|\.)linkedin\.com$/i, platform: "LinkedIn" },
+  { pattern: /(^|\.)pinterest\.com$/i, platform: "Pinterest" },
+  { pattern: /(^|\.)photos\.google\.com$|(^|\.)drive\.google\.com$|(^|\.)dropbox\.com$|(^|\.)onedrive\.live\.com$/i, platform: "Cloud / Photo Share" }
+];
+function detectSharedPlatformFromMetadata(params) {
+  const ua = String(params.userAgent || "");
+  for (const rule of SHARED_UA_RULES) {
+    if (rule.pattern.test(ua)) {
+      return {
+        blocked: true,
+        platform: rule.platform,
+        reason: `Blocked: Attendance QR cannot be opened inside ${rule.platform}. Scan the live QR code directly in class using your browser.`
+      };
+    }
+  }
+  const ref = String(params.referer || "").trim();
+  if (ref) {
+    try {
+      const refHost = new URL(ref).hostname.toLowerCase();
+      for (const rule of SHARED_HOST_RULES) {
+        if (rule.pattern.test(refHost)) {
+          return {
+            blocked: true,
+            platform: rule.platform,
+            reason: `Blocked: Attendance QR links shared via ${rule.platform} are not permitted. Scan the live QR code directly in class.`
+          };
+        }
+      }
+    } catch {
+    }
+  }
+  const search = String(params.urlSearch || "").trim();
+  if (search) {
+    try {
+      const qs = new URLSearchParams(search);
+      const utmSource = (qs.get("utm_source") || "").trim().toLowerCase();
+      if (qs.has("fbclid") || qs.has("igshid") || qs.has("ttclid") || qs.has("twclid")) {
+        return {
+          blocked: true,
+          platform: "Social Platform",
+          reason: "Blocked: Shared social media links are not permitted. Scan the live QR code directly in class."
+        };
+      }
+      if (/^(whatsapp|telegram|facebook|instagram|messenger|discord|tiktok|snapchat|line|wechat|twitter|x|slack|teams)$/i.test(
+        utmSource
+      )) {
+        return {
+          blocked: true,
+          platform: utmSource,
+          reason: `Blocked: Links shared from ${utmSource} are not permitted. Scan the live QR code directly in class.`
+        };
+      }
+    } catch {
+    }
+  }
+  return { blocked: false };
+}
+
 // serverApp.ts
 var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 var ACTIVATION_PIN_EXPIRY_MS = 24 * 60 * 60 * 1e3;
@@ -319,8 +415,14 @@ async function verifyPinChallengeToken(token) {
     return null;
   }
 }
-var QR_TOKEN_VALIDITY_MS = 15 * 1e3;
+var QR_TOKEN_VALIDITY_MS = 10 * 1e3;
 var CHECKIN_GRANT_VALIDITY_MS = 2 * 60 * 1e3;
+function computeClientDeviceHash(deviceNonce, userAgent) {
+  const cleanNonce = typeof deviceNonce === "string" ? deviceNonce.trim() : "";
+  if (!cleanNonce || cleanNonce.length < 16) return "";
+  const ua = typeof userAgent === "string" ? userAgent.trim() : "";
+  return crypto.createHash("sha256").update(`${cleanNonce}|${ua}`).digest("hex").slice(0, 32);
+}
 var activePinCache = /* @__PURE__ */ new Map();
 var usedScanNonces = /* @__PURE__ */ new Map();
 var lastDbMaintenanceAt = 0;
@@ -2076,6 +2178,10 @@ function createApiApp() {
         rotatePin,
         updatedBy: auth.username
       });
+      const rawGeoLat = Number(req.body?.geoLat);
+      const rawGeoLng = Number(req.body?.geoLng);
+      const rawGeoRad = Number(req.body?.geoRad);
+      const hasValidGeo = Number.isFinite(rawGeoLat) && Number.isFinite(rawGeoLng) && Math.abs(rawGeoLat) <= 90 && Math.abs(rawGeoLng) <= 180;
       const iat = Date.now();
       pruneUsedScanNonces(iat);
       const exp = iat + QR_TOKEN_VALIDITY_MS;
@@ -2087,7 +2193,12 @@ function createApiApp() {
         courseId: resolvedCourseId,
         week,
         sessionKey,
-        pinRequired: pinConfig.enabled
+        pinRequired: pinConfig.enabled,
+        ...hasValidGeo ? {
+          geoLat: Number(rawGeoLat.toFixed(6)),
+          geoLng: Number(rawGeoLng.toFixed(6)),
+          geoRad: Number.isFinite(rawGeoRad) && rawGeoRad > 0 ? Math.min(rawGeoRad, 1e3) : 150
+        } : {}
       });
       res.json({
         success: true,
@@ -2104,6 +2215,26 @@ function createApiApp() {
   });
   app2.post("/api/qr/verify", async (req, res) => {
     try {
+      const platformCheck = detectSharedPlatformFromMetadata({
+        userAgent: String(req.headers["user-agent"] || ""),
+        referer: String(req.headers.referer || req.headers.referrer || "")
+      });
+      if (platformCheck.blocked) {
+        res.status(403).json({
+          success: false,
+          code: "QR_SHARED_PLATFORM_BLOCKED",
+          message: platformCheck.reason || "QR access blocked on shared messaging or social platforms."
+        });
+        return;
+      }
+      if (req.body?.platformBlockedReason) {
+        res.status(403).json({
+          success: false,
+          code: "QR_SECURITY_BLOCKED",
+          message: String(req.body.platformBlockedReason)
+        });
+        return;
+      }
       const sig = String(req.body?.sig || "").trim();
       if (!sig) {
         res.status(403).json({
@@ -2127,12 +2258,13 @@ function createApiApp() {
         res.status(410).json({
           success: false,
           code: "QR_EXPIRED",
-          message: "QR Code expired (15s limit). Scan the newest live code in class."
+          message: "QR Code expired (10s live limit). Photos or shared codes cannot be used\u2014scan the newest live QR in class."
         });
         return;
       }
       const latestPinConfig = await readPinConfig(payload.sessionKey);
       const pinRequired = latestPinConfig ? latestPinConfig.enabled : payload.pinRequired;
+      const deviceHash = computeClientDeviceHash(req.body?.deviceNonce, req.headers["user-agent"]);
       const grantExp = now + CHECKIN_GRANT_VALIDITY_MS;
       const checkinToken = await signCheckinGrant({
         v: 1,
@@ -2143,8 +2275,14 @@ function createApiApp() {
         courseId: payload.courseId,
         week: payload.week,
         sessionKey: payload.sessionKey,
-        pinRequired
+        pinRequired,
+        ...deviceHash ? { deviceHash } : {}
       });
+      const signedGeo = typeof payload.geoLat === "number" && typeof payload.geoLng === "number" ? {
+        lat: payload.geoLat,
+        lng: payload.geoLng,
+        radius: typeof payload.geoRad === "number" && payload.geoRad > 0 ? payload.geoRad : 150
+      } : void 0;
       res.json({
         success: true,
         checkinToken,
@@ -2152,7 +2290,8 @@ function createApiApp() {
         pinRequired,
         courseName: payload.courseName,
         courseId: payload.courseId,
-        week: payload.week
+        week: payload.week,
+        ...signedGeo ? { geoConstraints: signedGeo } : {}
       });
     } catch {
       res.status(500).json({ success: false, message: "Could not verify QR code. Please try again." });
@@ -2188,6 +2327,18 @@ function createApiApp() {
       const coursesObj = await fbGet("courses") || {};
       let verifiedGrant = null;
       if (!kioskAuth) {
+        const platformCheck = detectSharedPlatformFromMetadata({
+          userAgent: String(req.headers["user-agent"] || ""),
+          referer: String(req.headers.referer || req.headers.referrer || "")
+        });
+        if (platformCheck.blocked) {
+          res.status(403).json({
+            success: false,
+            code: "QR_SHARED_PLATFORM_BLOCKED",
+            message: platformCheck.reason || "QR check-in blocked on shared messaging or social platforms."
+          });
+          return;
+        }
         const checkinToken = String(req.body?.checkinToken || "").trim();
         verifiedGrant = await verifyCheckinGrant(checkinToken);
         if (!verifiedGrant) {
@@ -2197,6 +2348,20 @@ function createApiApp() {
             message: "QR verification expired. Please scan the live QR code again."
           });
           return;
+        }
+        if (verifiedGrant.deviceHash) {
+          const requestDeviceHash = computeClientDeviceHash(
+            req.body?.deviceNonce,
+            req.headers["user-agent"]
+          );
+          if (!requestDeviceHash || !timingSafeStringEqual(requestDeviceHash, verifiedGrant.deviceHash)) {
+            res.status(403).json({
+              success: false,
+              code: "QR_DEVICE_MISMATCH",
+              message: "QR check-in blocked: this verification token was shared from another device or platform."
+            });
+            return;
+          }
         }
         const now = Date.now();
         pruneUsedScanNonces(now);

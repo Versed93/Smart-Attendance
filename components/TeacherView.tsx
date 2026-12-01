@@ -163,6 +163,9 @@ interface TeacherViewProps {
     week: string;
     requirePin?: boolean;
     rotatePin?: boolean;
+    geoLat?: number;
+    geoLng?: number;
+    geoRad?: number;
   }) => Promise<{
     success: boolean;
     qrToken?: string;
@@ -263,6 +266,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [scanResult, setScanResult] = useState<{ type: 'success' | 'error' | 'duplicate', message: string} | null>(null);
   const [isGeoEnabled, setIsGeoEnabled] = useState(false);
   const [teacherLocation, setTeacherLocation] = useState<{lat: number, lng: number} | null>(null);
+  const teacherLocationRef = useRef<{lat: number, lng: number} | null>(teacherLocation);
+  teacherLocationRef.current = teacherLocation;
   const [locationStatus, setLocationStatus] = useState<'idle' | 'fetching' | 'success' | 'error' | 'denied'>('idle');
   const [showManualModal, setShowManualModal] = useState(false);
   const [activeTab, setActiveTab] = useState<'attendance' | 'matrix' | 'history'>('attendance');
@@ -768,12 +773,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         ? courses.find((c) => c.courseName.trim().toUpperCase() === courseName.trim().toUpperCase())
         : undefined;
       const configKey = `${courseName || 'General Session'}|${matchedCourse?.id || ''}|${selectedWeek || 'W1'}`;
+      const activeGeo = isGeoEnabled && teacherLocation ? teacherLocation : null;
       const res = await onIssueQrToken({
         courseName: courseName || 'General Session',
         courseId: matchedCourse?.id,
         week: selectedWeek || 'W1',
         requirePin: effectiveRequirePin,
         rotatePin: Boolean(options?.rotatePin),
+        ...(activeGeo ? { geoLat: activeGeo.lat, geoLng: activeGeo.lng, geoRad: 150 } : {}),
       });
       if (res?.success && res.qrToken && res.iat && res.exp) {
         const nextState = {
@@ -790,7 +797,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       }
       return null;
     },
-    [onIssueQrToken, courseName, courses, selectedWeek, pinRequired]
+    [onIssueQrToken, courseName, courses, selectedWeek, pinRequired, isGeoEnabled, teacherLocation]
   );
 
   useEffect(() => {
@@ -817,7 +824,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     void refreshToken();
     const interval = setInterval(() => {
       void refreshToken();
-    }, 5000);
+    }, 4000);
     return () => {
       cancelled = true;
       clearInterval(interval);
@@ -1626,10 +1633,20 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         setLocationStatus('fetching');
         requestCurrentPosition(
             (pos) => {
-                setTeacherLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+                const nextLoc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+                teacherLocationRef.current = nextLoc;
+                setTeacherLocation(nextLoc);
                 setLocationStatus('success');
             },
             (code, msg) => {
+                if (isDemoSandbox) {
+                    const demoLoc = { lat: 2.2885, lng: 111.8315 };
+                    teacherLocationRef.current = demoLoc;
+                    setTeacherLocation(demoLoc);
+                    setLocationStatus('success');
+                    return;
+                }
+                teacherLocationRef.current = null;
                 setIsGeoEnabled(false);
                 setTeacherLocation(null);
                 setLocationStatus(code === 1 ? 'denied' : 'error');
@@ -1637,6 +1654,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             }
         );
     } else {
+        teacherLocationRef.current = null;
         setTeacherLocation(null);
         setLocationStatus('idle');
     }
@@ -1651,6 +1669,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     );
   };
 
+  const isGeoPending = isGeoEnabled && !teacherLocation && locationStatus === 'fetching';
+
   const buildCurrentSyncPayload = useCallback(
     (overrides?: Partial<ClassroomSyncPayload>): ClassroomSyncPayload => {
       const matchedCourse = courseName
@@ -1658,7 +1678,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         : undefined;
       return {
         active: true,
-        geoPending: false,
+        geoPending: isGeoPending,
         baseUrl,
         courseName,
         courseId: matchedCourse?.id,
@@ -1686,6 +1706,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       selectedWeek,
       isOfflineMode,
       isGeoEnabled,
+      isGeoPending,
       teacherLocation,
       qrErrorCorrection,
       qrMargin,
@@ -1764,7 +1785,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     publishClassroomSyncState(
       buildCurrentSyncPayload({
         active: true,
-        geoPending: false,
       })
     );
 
@@ -1808,13 +1828,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const launchClassroomDisplay = (options: {
     geoEnabled: boolean;
     location: { lat: number; lng: number } | null;
+    geoPending?: boolean;
     targetScreen?: ExtendedScreenInfo | null;
   }): 'extended_window' | 'in_page' => {
     const payload = buildCurrentSyncPayload({
       active: true,
       isGeoEnabled: options.geoEnabled,
       teacherLocation: options.location,
-      geoPending: false,
+      geoPending: Boolean(options.geoPending),
     });
 
     const targetExtendedScreen =
@@ -1856,28 +1877,45 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   };
 
   const handleDirectLaunchClassroom = () => {
-    // If geolocation is toggled on in Settings without cached coordinates yet, acquire silently in background
-    if (isGeoEnabled && !teacherLocation) {
+    // Automatically enable geolocation when classroom goes live so scans enforce campus/room radius
+    setIsGeoEnabled(true);
+    const currentCachedLoc = teacherLocationRef.current;
+    const needsLocationFetch = !currentCachedLoc;
+
+    if (needsLocationFetch) {
       setLocationStatus('fetching');
       requestCurrentPosition(
         (pos) => {
-          setTeacherLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+          const nextLoc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+          teacherLocationRef.current = nextLoc;
+          setTeacherLocation(nextLoc);
           setLocationStatus('success');
         },
         (code, msg) => {
+          if (isDemoSandbox) {
+            const demoLoc = { lat: 2.2885, lng: 111.8315 };
+            teacherLocationRef.current = demoLoc;
+            setTeacherLocation(demoLoc);
+            setLocationStatus('success');
+            return;
+          }
+          teacherLocationRef.current = null;
           setIsGeoEnabled(false);
           setTeacherLocation(null);
           setLocationStatus(code === 1 ? 'denied' : 'error');
           showToast('error', msg);
         }
       );
+    } else {
+      setLocationStatus('success');
     }
 
     const cachedExt = extendedScreenInfo || pickExtendedScreen(screenDetailsRef.current);
     if (cachedExt) {
       launchClassroomDisplay({
-        geoEnabled: isGeoEnabled,
-        location: teacherLocation,
+        geoEnabled: true,
+        location: currentCachedLoc,
+        geoPending: needsLocationFetch,
         targetScreen: cachedExt,
       });
       return;
@@ -1886,19 +1924,22 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     // If an extended display is reported and details weren't cached yet, resolve once before falling back
     if (isExtendedScreenReported() && !screenDetailsRef.current) {
       void getScreenDetailsSafe().then((details) => {
+        const latestLoc = teacherLocationRef.current;
         if (details) {
           screenDetailsRef.current = details;
           const picked = pickExtendedScreen(details);
           setExtendedScreenInfo(picked);
           launchClassroomDisplay({
-            geoEnabled: isGeoEnabled,
-            location: teacherLocation,
+            geoEnabled: true,
+            location: latestLoc,
+            geoPending: !latestLoc,
             targetScreen: picked,
           });
         } else {
           launchClassroomDisplay({
-            geoEnabled: isGeoEnabled,
-            location: teacherLocation,
+            geoEnabled: true,
+            location: latestLoc,
+            geoPending: !latestLoc,
             targetScreen: null,
           });
         }
@@ -1908,8 +1949,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
     // Single screen: enter fullscreen Classroom View synchronously on click without asking
     launchClassroomDisplay({
-      geoEnabled: isGeoEnabled,
-      location: teacherLocation,
+      geoEnabled: true,
+      location: currentCachedLoc,
+      geoPending: needsLocationFetch,
       targetScreen: null,
     });
   };
@@ -1925,6 +1967,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         currentTime={currentTime}
         qrErrorCorrection={qrErrorCorrection}
         qrMargin={qrMargin}
+        geoPending={isGeoPending}
         pinRequired={pinRequired}
         classroomPin={signedQrState?.pin || ''}
         pinDisplayMode={pinDisplayMode}
@@ -3664,7 +3707,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                     <div className="flex flex-col">
                                         <span className="text-xs font-bold text-gray-800">Geolocation</span>
                                         <div className="flex items-center gap-2 mt-1">
-                                            <span className="text-[9px] font-bold text-gray-400 uppercase">Proximity Check</span>
+                                            <span className="text-[9px] font-bold text-gray-400 uppercase">Proximity Check · Auto-On Live</span>
                                             {locationStatus === 'fetching' && <span className="text-[9px] font-bold text-blue-500 uppercase">FETCHING...</span>}
                                             {locationStatus === 'success' && <span className="text-[9px] font-bold text-green-500 uppercase flex items-center gap-1"><CheckIcon className="w-3 h-3"/>LOCKED</span>}
                                             {locationStatus === 'denied' && <span className="text-[9px] font-bold text-red-500 uppercase">DENIED</span>}

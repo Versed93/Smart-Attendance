@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import QRCode from 'qrcode';
 import { CheckCircleIcon } from './icons/CheckCircleIcon';
 import { LockClosedIcon } from './icons/LockClosedIcon';
@@ -11,6 +11,15 @@ import { TrashIcon } from './icons/TrashIcon';
 import { MapPinIcon } from './icons/MapPinIcon';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { PreRegisteredStudent } from '../studentList';
+import {
+  clearQrSecurityBlock,
+  detectBrowserSharedPlatform,
+  getOrCreateStudentDeviceNonce,
+  getQrSecurityBlock,
+  isScreenshotOrShareShortcut,
+  scrubQrUrlFromAddressBar,
+  triggerQrSecurityBlock,
+} from '../utils/qrSecurity';
 
 const QR_REFRESH_INTERVAL = 15;
 
@@ -48,7 +57,7 @@ interface StudentViewProps {
   onSessionScanned?: (session: { courseName?: string; courseId?: string; week?: string; checkinToken?: string }) => void;
 }
 
-type Status = 'landing' | 'validating' | 'validating-gps' | 'gps-prompt' | 'form' | 'submitting' | 'success' | 'error' | 'show-student-qr' | 'device-locked' | 'checking-firebase' | 'history';
+type Status = 'landing' | 'validating' | 'validating-gps' | 'gps-prompt' | 'form' | 'submitting' | 'success' | 'error' | 'show-student-qr' | 'device-locked' | 'qr-blocked' | 'checking-firebase' | 'history';
 
 const STUDENT_PROFILE_KEY = 'attendance-student-profile-v1';
 const STUDENT_HISTORY_KEY = 'attendance-student-history-v1';
@@ -119,6 +128,22 @@ export const StudentView: React.FC<StudentViewProps> = ({
       return [];
     }
   });
+  const [qrBlockInfo, setQrBlockInfo] = useState<{ reason: string; expiresAt: number; persistentPlatform?: boolean } | null>(() => {
+    if (bypassRestrictions) return null;
+    const platformViolation = detectBrowserSharedPlatform();
+    if (platformViolation.blocked) {
+      const saved = triggerQrSecurityBlock(
+        platformViolation.reason || 'QR access blocked from shared messaging or social platform.'
+      );
+      return { reason: saved.reason, expiresAt: saved.expiresAt, persistentPlatform: true };
+    }
+    const existing = getQrSecurityBlock();
+    return existing ? { reason: existing.reason, expiresAt: existing.expiresAt } : null;
+  });
+  const [qrBlockRemainingSec, setQrBlockRemainingSec] = useState<number>(() => {
+    if (!qrBlockInfo) return 0;
+    return Math.max(0, Math.ceil((qrBlockInfo.expiresAt - Date.now()) / 1000));
+  });
   
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const autoFillRef = useRef<{ id?: string; name?: string }>({});
@@ -126,6 +151,31 @@ export const StudentView: React.FC<StudentViewProps> = ({
   const courseIdRef = useRef<string | undefined>(courseId);
   const scannedWeekRef = useRef<string | undefined>(scannedWeek);
   const [activeSuggestionField, setActiveSuggestionField] = useState<'id' | 'name' | null>(null);
+
+  const activateQrSecurityLock = useCallback(
+    (reason: string, persistentPlatform = false) => {
+      if (bypassRestrictions) return;
+      const saved = triggerQrSecurityBlock(reason);
+      setQrBlockInfo({
+        reason: saved.reason,
+        expiresAt: saved.expiresAt,
+        persistentPlatform,
+      });
+      setQrBlockRemainingSec(Math.max(1, Math.ceil((saved.expiresAt - Date.now()) / 1000)));
+      setShowScanner(false);
+      setStudentQrData('');
+      setCheckinToken('');
+      setQrSig('');
+      setToken('');
+      scrubQrUrlFromAddressBar();
+      if (canvasRef.current) {
+        const ctx = canvasRef.current.getContext('2d');
+        ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+      }
+      setStatus('qr-blocked');
+    },
+    [bypassRestrictions]
+  );
 
   useEffect(() => {
     courseNameRef.current = courseName;
@@ -191,10 +241,169 @@ export const StudentView: React.FC<StudentViewProps> = ({
   }, []);
 
   useEffect(() => {
+    if (status !== 'qr-blocked' || !qrBlockInfo) return;
+
+    const updateRemaining = () => {
+      const rem = Math.max(0, Math.ceil((qrBlockInfo.expiresAt - Date.now()) / 1000));
+      setQrBlockRemainingSec(rem);
+      if (rem <= 0) {
+        const stillSharedPlatform = detectBrowserSharedPlatform();
+        if (stillSharedPlatform.blocked) {
+          const refreshed = triggerQrSecurityBlock(
+            stillSharedPlatform.reason || qrBlockInfo.reason
+          );
+          setQrBlockInfo({
+            reason: refreshed.reason,
+            expiresAt: refreshed.expiresAt,
+            persistentPlatform: true,
+          });
+          setQrBlockRemainingSec(Math.max(1, Math.ceil((refreshed.expiresAt - Date.now()) / 1000)));
+          return;
+        }
+        clearQrSecurityBlock();
+        setQrBlockInfo(null);
+        setStatus('landing');
+      }
+    };
+
+    updateRemaining();
+    const timer = setInterval(updateRemaining, 1000);
+    return () => clearInterval(timer);
+  }, [status, qrBlockInfo]);
+
+  useEffect(() => {
+    if (bypassRestrictions) return;
+    const isProtectedQrFlow =
+      showScanner || status === 'show-student-qr' || status === 'validating' || status === 'form';
+    if (!isProtectedQrFlow) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const violationReason = isScreenshotOrShareShortcut(e);
+      if (violationReason) {
+        e.preventDefault();
+        e.stopPropagation();
+        activateQrSecurityLock(violationReason);
+      }
+    };
+
+    const onBeforePrint = () => {
+      activateQrSecurityLock('Print or Save PDF attempt detected. QR function blocked.');
+    };
+
+    const onCopyOrCut = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isEditable =
+        tag === 'input' || tag === 'textarea' || Boolean(target?.isContentEditable);
+      if (status !== 'show-student-qr' && isEditable) {
+        return;
+      }
+      e.preventDefault();
+      activateQrSecurityLock('Copy or share attempt detected on QR attendance screen. QR function blocked.');
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      if (status === 'show-student-qr' || showScanner) {
+        e.preventDefault();
+        activateQrSecurityLock('Save or share menu attempt detected on QR code. QR function blocked.');
+      }
+    };
+
+    const onVisibilityHidden = () => {
+      if (status === 'show-student-qr' && document.visibilityState === 'hidden') {
+        activateQrSecurityLock(
+          'Screenshot, photo capture, or switching apps to share the QR code detected. QR function blocked.'
+        );
+      }
+    };
+
+    const onWindowBlurOrPageHide = () => {
+      if (status === 'show-student-qr') {
+        activateQrSecurityLock(
+          'Screen capture or app-switching attempt detected while QR code was displayed. QR function blocked.'
+        );
+      }
+    };
+
+    let originalShare: Navigator['share'] | undefined;
+    let sharePatched = false;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        originalShare = navigator.share;
+        Object.defineProperty(navigator, 'share', {
+          configurable: true,
+          writable: true,
+          value: async () => {
+            activateQrSecurityLock('Sharing QR attendance links or passes to other platforms is blocked.');
+            throw new DOMException('Sharing QR attendance is blocked.', 'NotAllowedError');
+          },
+        });
+        sharePatched = true;
+      } catch {
+        // Ignore non-configurable navigator.share environments
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('beforeprint', onBeforePrint);
+    document.addEventListener('copy', onCopyOrCut, true);
+    document.addEventListener('cut', onCopyOrCut, true);
+    document.addEventListener('contextmenu', onContextMenu, true);
+    if (status === 'show-student-qr') {
+      document.addEventListener('visibilitychange', onVisibilityHidden);
+      window.addEventListener('blur', onWindowBlurOrPageHide);
+      window.addEventListener('pagehide', onWindowBlurOrPageHide);
+    }
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('beforeprint', onBeforePrint);
+      document.removeEventListener('copy', onCopyOrCut, true);
+      document.removeEventListener('cut', onCopyOrCut, true);
+      document.removeEventListener('contextmenu', onContextMenu, true);
+      if (status === 'show-student-qr') {
+        document.removeEventListener('visibilitychange', onVisibilityHidden);
+        window.removeEventListener('blur', onWindowBlurOrPageHide);
+        window.removeEventListener('pagehide', onWindowBlurOrPageHide);
+      }
+      if (sharePatched && originalShare) {
+        try {
+          Object.defineProperty(navigator, 'share', {
+            configurable: true,
+            writable: true,
+            value: originalShare,
+          });
+        } catch {
+          // Ignore restore errors
+        }
+      }
+    };
+  }, [activateQrSecurityLock, bypassRestrictions, showScanner, status]);
+
+  useEffect(() => {
     let cancelled = false;
     const checkStatus = async () => {
         await Promise.resolve();
         if (cancelled) return;
+
+        if (!bypassRestrictions) {
+          const platformViolation = detectBrowserSharedPlatform();
+          if (platformViolation.blocked) {
+            activateQrSecurityLock(
+              platformViolation.reason || 'QR access blocked on shared messaging or social platforms.',
+              true
+            );
+            return;
+          }
+          const activeBlock = getQrSecurityBlock();
+          if (activeBlock) {
+            setQrBlockInfo({ reason: activeBlock.reason, expiresAt: activeBlock.expiresAt });
+            setQrBlockRemainingSec(Math.max(1, Math.ceil(activeBlock.remainingMs / 1000)));
+            setShowScanner(false);
+            setStatus('qr-blocked');
+            return;
+          }
+        }
 
         if (!token) {
             setStatus('landing');
@@ -209,8 +418,11 @@ export const StudentView: React.FC<StudentViewProps> = ({
           return;
         }
 
+        let effectiveGeo = geoConstraints;
+
         if (!bypassRestrictions && !isOfflineScan && !isDemoMode) {
           try {
+            const deviceNonce = getOrCreateStudentDeviceNonce();
             const res = await fetch('/api/qr/verify', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -220,14 +432,24 @@ export const StudentView: React.FC<StudentViewProps> = ({
                 courseName: courseNameRef.current || '',
                 courseId: courseIdRef.current || '',
                 week: scannedWeekRef.current || '',
+                deviceNonce,
               }),
             });
             const data = await res.json().catch(() => null);
             if (cancelled) return;
             if (!res.ok || !data?.success || !data?.checkinToken) {
               setCheckinToken('');
+              if (data?.code === 'QR_SHARED_PLATFORM_BLOCKED' || data?.code === 'QR_SECURITY_BLOCKED') {
+                activateQrSecurityLock(
+                  data?.message || 'QR attendance blocked due to photo/share violation.'
+                );
+                return;
+              }
               setStatus('error');
-              setMessage(data?.message || 'QR Code expired (15s limit). Scan the newest live code in class.');
+              setMessage(
+                data?.message ||
+                  'QR Code expired (10s limit). Photos or shared codes cannot be used—scan the newest live code in class.'
+              );
               return;
             }
             setCheckinToken(data.checkinToken);
@@ -244,6 +466,28 @@ export const StudentView: React.FC<StudentViewProps> = ({
               scannedWeekRef.current = data.week;
               setScannedWeek(data.week);
             }
+            if (
+              data.geoConstraints &&
+              typeof data.geoConstraints.lat === 'number' &&
+              typeof data.geoConstraints.lng === 'number'
+            ) {
+              effectiveGeo = {
+                lat: data.geoConstraints.lat,
+                lng: data.geoConstraints.lng,
+                radius:
+                  typeof data.geoConstraints.radius === 'number' && data.geoConstraints.radius > 0
+                    ? data.geoConstraints.radius
+                    : 150,
+              };
+              if (
+                !geoConstraints ||
+                geoConstraints.lat !== effectiveGeo.lat ||
+                geoConstraints.lng !== effectiveGeo.lng ||
+                geoConstraints.radius !== effectiveGeo.radius
+              ) {
+                setGeoConstraints(effectiveGeo);
+              }
+            }
             onSessionScanned?.({
               courseName: data.courseName || courseNameRef.current || undefined,
               courseId: data.courseId || courseIdRef.current || undefined,
@@ -258,8 +502,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
           }
         }
 
-        if (geoConstraints && !bypassRestrictions) {
-            requestGpsVerification(geoConstraints);
+        if (effectiveGeo && !bypassRestrictions) {
+            requestGpsVerification(effectiveGeo);
         } else {
             setStatus('form');
         }
@@ -267,7 +511,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
     void checkStatus();
     return () => { cancelled = true; };
-  }, [bypassRestrictions, geoConstraints, isDemoMode, isOfflineScan, onSessionScanned, qrSig, requestGpsVerification, token]);
+  }, [activateQrSecurityLock, bypassRestrictions, geoConstraints, isDemoMode, isOfflineScan, onSessionScanned, qrSig, requestGpsVerification, token]);
 
   useEffect(() => {
     if (status === 'show-student-qr' && canvasRef.current && studentQrData) {
@@ -382,6 +626,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
       setStatus('device-locked');
       const lockKey = `attendance-device-lock-v1-${getSessionDateId()}-${courseName || 'general'}`;
       if (!bypassRestrictions && !isDemoMode) localStorage.setItem(lockKey, 'true');
+    } else if (result.code === 'QR_SHARED_PLATFORM_BLOCKED' || result.code === 'QR_DEVICE_MISMATCH') {
+      activateQrSecurityLock(result.message);
     } else if (
       result.code === 'INVALID_PIN' ||
       result.message.toLowerCase().includes('pin') ||
@@ -515,8 +761,36 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
   const handleScanJoin = (data: string) => {
       setShowScanner(false);
+      scrubQrUrlFromAddressBar();
+      if (!bypassRestrictions) {
+        const platformViolation = detectBrowserSharedPlatform();
+        if (platformViolation.blocked) {
+          activateQrSecurityLock(
+            platformViolation.reason || 'QR access blocked on shared platforms.',
+            true
+          );
+          return;
+        }
+        const activeBlock = getQrSecurityBlock();
+        if (activeBlock) {
+          setQrBlockInfo({ reason: activeBlock.reason, expiresAt: activeBlock.expiresAt });
+          setQrBlockRemainingSec(Math.max(1, Math.ceil(activeBlock.remainingMs / 1000)));
+          setStatus('qr-blocked');
+          return;
+        }
+      }
       try {
           const url = new URL(data);
+          if (
+            !bypassRestrictions &&
+            (url.searchParams.has('fbclid') ||
+              url.searchParams.has('igshid') ||
+              url.searchParams.has('ttclid') ||
+              url.searchParams.has('twclid'))
+          ) {
+            activateQrSecurityLock('Shared social media QR links are blocked.');
+            return;
+          }
           const t = url.searchParams.get('t');
           const sig = url.searchParams.get('sig') || '';
           const pinFlag = url.searchParams.get('pin') === '1';
@@ -570,6 +844,27 @@ export const StudentView: React.FC<StudentViewProps> = ({
       }
   };
 
+  const handleOpenScanner = () => {
+    if (!bypassRestrictions) {
+      const platformViolation = detectBrowserSharedPlatform();
+      if (platformViolation.blocked) {
+        activateQrSecurityLock(
+          platformViolation.reason || 'QR access blocked on shared platforms.',
+          true
+        );
+        return;
+      }
+      const activeBlock = getQrSecurityBlock();
+      if (activeBlock) {
+        setQrBlockInfo({ reason: activeBlock.reason, expiresAt: activeBlock.expiresAt });
+        setQrBlockRemainingSec(Math.max(1, Math.ceil(activeBlock.remainingMs / 1000)));
+        setStatus('qr-blocked');
+        return;
+      }
+    }
+    setShowScanner(true);
+  };
+
   const handleDeleteHistory = (id: string) => {
     const newHistory = history.filter(h => h.id !== id);
     setHistory(newHistory);
@@ -577,6 +872,57 @@ export const StudentView: React.FC<StudentViewProps> = ({
       localStorage.setItem(STUDENT_HISTORY_KEY, JSON.stringify(newHistory));
     }
   };
+
+  if (status === 'qr-blocked') {
+    return (
+      <div className="text-center py-8 animate-in zoom-in duration-300 select-none">
+        <div className="w-20 h-20 bg-red-100 text-red-600 rounded-3xl flex items-center justify-center mx-auto mb-5 border border-red-200 shadow-sm">
+          <LockClosedIcon className="w-11 h-11" />
+        </div>
+        <h2 className="text-2xl font-black text-red-700 tracking-tight mb-2">QR Function Blocked</h2>
+        <p className="text-xs font-bold text-gray-700 bg-red-50 border border-red-200 rounded-2xl p-4 mb-5 leading-relaxed">
+          {qrBlockInfo?.reason ||
+            'Screenshot, photo capture, or external platform sharing attempt detected. QR attendance is disabled.'}
+        </p>
+
+        <div className="bg-gray-900 text-white rounded-2xl p-4 mb-6 shadow-md">
+          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-red-300">Security Cooldown</p>
+          <p className="text-3xl font-mono font-black tabular-nums mt-1">{qrBlockRemainingSec}s</p>
+          <p className="text-[11px] font-medium text-gray-300 mt-2">
+            {qrBlockInfo?.persistentPlatform
+              ? 'Close this in-app browser and open the attendance portal directly in Safari or Chrome.'
+              : 'Do not take photos, screenshots, or share attendance links to WhatsApp, Telegram, or social apps.'}
+          </p>
+        </div>
+
+        <div className="space-y-3">
+          {isDemoMode && (
+            <button
+              type="button"
+              onClick={() => {
+                clearQrSecurityBlock();
+                setQrBlockInfo(null);
+                setQrBlockRemainingSec(0);
+                setStatus('landing');
+              }}
+              className="w-full bg-indigo-600 text-white font-bold py-3.5 rounded-xl hover:bg-indigo-700 transition-all text-xs uppercase tracking-widest"
+            >
+              Reset Demo Block
+            </button>
+          )}
+          {onSwitchToTeacher && (
+            <button
+              type="button"
+              onClick={onSwitchToTeacher}
+              className="w-full bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold py-3 rounded-xl transition-all text-[10px] uppercase tracking-widest"
+            >
+              Lecturer Access
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (status === 'landing') {
       return (
@@ -592,7 +938,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
               <div className="space-y-4">
                   {/* MAIN ACTION: Student Scan (Now a bit smaller) */}
                   <button 
-                      onClick={() => setShowScanner(true)}
+                      onClick={handleOpenScanner}
                       className="w-full bg-indigo-600 text-white font-bold py-4 rounded-2xl hover:bg-black active:scale-95 transition-all shadow-xl shadow-indigo-100 flex items-center justify-center gap-3 uppercase tracking-[0.1em] text-xs"
                   >
                       <CameraIcon className="w-5 h-5" />
@@ -625,7 +971,13 @@ export const StudentView: React.FC<StudentViewProps> = ({
                   </p>
               </div>
 
-              {showScanner && <QrScanner onScan={handleScanJoin} onClose={() => setShowScanner(false)} />}
+              {showScanner && (
+                <QrScanner
+                  onScan={handleScanJoin}
+                  onClose={() => setShowScanner(false)}
+                  onSecurityViolation={(reason) => activateQrSecurityLock(reason)}
+                />
+              )}
           </div>
       );
   }
@@ -657,6 +1009,23 @@ export const StudentView: React.FC<StudentViewProps> = ({
                   {entry.type === 'offline' && entry.qrData ? (
                     <button 
                       onClick={() => {
+                        if (!bypassRestrictions) {
+                          const platformViolation = detectBrowserSharedPlatform();
+                          if (platformViolation.blocked) {
+                            activateQrSecurityLock(
+                              platformViolation.reason || 'QR access blocked on shared platforms.',
+                              true
+                            );
+                            return;
+                          }
+                          const activeBlock = getQrSecurityBlock();
+                          if (activeBlock) {
+                            setQrBlockInfo({ reason: activeBlock.reason, expiresAt: activeBlock.expiresAt });
+                            setQrBlockRemainingSec(Math.max(1, Math.ceil(activeBlock.remainingMs / 1000)));
+                            setStatus('qr-blocked');
+                            return;
+                          }
+                        }
                         setStudentQrData(entry.qrData!);
                         setStatus('show-student-qr');
                       }}
@@ -804,13 +1173,31 @@ export const StudentView: React.FC<StudentViewProps> = ({
     const strokeDashoffset = circumference * (1 - qrRefreshSeconds / QR_REFRESH_INTERVAL);
 
     return (
-        <div className="text-center py-6">
+        <div
+          onContextMenu={(e) => {
+            e.preventDefault();
+            activateQrSecurityLock('Save or share menu attempt detected on QR code. QR function blocked.');
+          }}
+          style={{ WebkitTouchCallout: 'none', userSelect: 'none' }}
+          className="text-center py-6 select-none print:hidden"
+        >
             <h2 className="text-xl font-bold text-gray-900 mb-2">Check-in Token</h2>
-            <p className="text-xs text-gray-400 font-bold uppercase tracking-widest mb-6">Show this to your lecturer</p>
+            <p className="text-xs text-gray-400 font-bold uppercase tracking-widest mb-4">Show this to your lecturer</p>
+            <p className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 mb-5 inline-block uppercase tracking-wider">
+              Anti-Share Protection Active · Do Not Screenshot or Share
+            </p>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-4 mb-8">
                 <div className="bg-white p-3 rounded-3xl border-4 border-gray-100 relative min-h-[228px] min-w-[228px] sm:min-h-[244px] sm:min-w-[244px] flex items-center justify-center shadow-sm">
                     {isQrLoading && <div className="absolute inset-0 flex items-center justify-center bg-white/80 z-10 rounded-xl"><div className="animate-spin h-8 w-8 border-4 border-indigo-600 border-t-transparent rounded-full"></div></div>}
-                    <canvas ref={canvasRef} className="rounded-xl" />
+                    <canvas
+                      ref={canvasRef}
+                      draggable={false}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        activateQrSecurityLock('Save or copy attempt detected on QR image. QR function blocked.');
+                      }}
+                      className="rounded-xl pointer-events-none select-none"
+                    />
                 </div>
                 <div
                   className="bg-indigo-50/80 border border-indigo-100 rounded-2xl px-4 py-3 flex sm:flex-col items-center justify-center gap-3 sm:gap-2 w-full max-w-[228px] sm:w-auto sm:min-w-[104px] shadow-sm"
