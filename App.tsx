@@ -136,6 +136,7 @@ const MainApp: React.FC = () => {
   );
 
   const [isAuthenticated, setIsAuthenticated] = useState(() => Boolean(initialDemoSnapshot));
+  const [isRestoringSession, setIsRestoringSession] = useState(() => !initialDemoSnapshot && !token);
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
 
   // Always direct root URL opens to Main Access ('teacher' -> LoginView when unauthenticated),
@@ -237,6 +238,7 @@ const MainApp: React.FC = () => {
   const coursesRef = useRef<CourseProfile[]>(courses);
   const activeCourseRef = useRef<string>(activeCourse);
   const authTokenRef = useRef<string>(authToken);
+  const isAuthenticatedRef = useRef<boolean>(isAuthenticated);
   const sheetSyncInFlightRef = useRef<boolean>(false);
   const lastSheetSyncAtRef = useRef<number>(0);
 
@@ -251,6 +253,10 @@ const MainApp: React.FC = () => {
   useEffect(() => {
     authTokenRef.current = authToken;
   }, [authToken]);
+
+  useEffect(() => {
+    isAuthenticatedRef.current = isAuthenticated;
+  }, [isAuthenticated]);
 
   const toCourseKey = useCallback((name: string) => {
     const clean = name.trim();
@@ -270,6 +276,7 @@ const MainApp: React.FC = () => {
 
   const clearClientSession = useCallback((noticeMessage?: string) => {
     authTokenRef.current = '';
+    isAuthenticatedRef.current = false;
     setIsAuthenticated(false);
     setAuthToken('');
     setCurrentAdminName('');
@@ -358,10 +365,14 @@ const MainApp: React.FC = () => {
       return;
     }
     const activeToken = authTokenRef.current;
-    if (activeToken) {
+    if (isAuthenticatedRef.current || activeToken) {
       void fetch('/api/auth/logout', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${activeToken}` },
+        credentials: 'same-origin',
+        headers: {
+          'X-Requested-With': 'SmartAttendance',
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+        },
       }).catch(() => { /* ignore */ });
     }
     clearClientSession();
@@ -377,14 +388,19 @@ const MainApp: React.FC = () => {
       }
       const activeToken = authTokenRef.current || '';
       const headers = new Headers(options.headers || {});
+      headers.set('X-Requested-With', 'SmartAttendance');
       if (activeToken) {
         headers.set('Authorization', `Bearer ${activeToken}`);
       }
       if (options.body && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
       }
-      const res = await fetch(url, { ...options, headers });
-      if (res.status === 401 && activeToken) {
+      const res = await fetch(url, {
+        ...options,
+        credentials: options.credentials || 'same-origin',
+        headers,
+      });
+      if (res.status === 401 && isAuthenticatedRef.current) {
         let msg = 'Your session expired or was revoked by the Administrator.';
         try {
           const body = (await res.clone().json()) as { error?: string };
@@ -397,34 +413,77 @@ const MainApp: React.FC = () => {
     [clearClientSession, isDemoMode]
   );
 
-  // Load public non-secret configuration on boot
+  // Load public non-secret configuration and restore HttpOnly cookie session on boot
   useEffect(() => {
-    if (isDemoMode) return;
+    if (isDemoMode) {
+      setIsRestoringSession(false);
+      return;
+    }
     let cancelled = false;
-    const loadPublicCfg = async () => {
+    const loadBootState = async () => {
       try {
-        const res = await fetch('/api/config/public', { cache: 'no-store' });
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
-        if (cancelled || !data) return;
-        setNeedsAdminSetup(Boolean(data.needsAdminSetup));
-        if (
-          data.integrationType === 'google_sheets' ||
-          data.integrationType === 'airtable' ||
-          data.integrationType === 'firebase'
-        ) {
-          setIntegrationType(data.integrationType);
+        const [cfgRes, sessionRes] = await Promise.all([
+          fetch('/api/config/public', { cache: 'no-store', credentials: 'same-origin' }),
+          !token
+            ? fetch('/api/auth/session', {
+                cache: 'no-store',
+                credentials: 'same-origin',
+                headers: { 'X-Requested-With': 'SmartAttendance' },
+              })
+            : Promise.resolve(null),
+        ]);
+
+        if (!cancelled && cfgRes.ok) {
+          const data = await cfgRes.json();
+          if (!cancelled && data) {
+            setNeedsAdminSetup(Boolean(data.needsAdminSetup));
+            if (
+              data.integrationType === 'google_sheets' ||
+              data.integrationType === 'airtable' ||
+              data.integrationType === 'firebase'
+            ) {
+              setIntegrationType(data.integrationType);
+            }
+          }
         }
-      } catch { /* ignore */ }
+
+        if (!cancelled && sessionRes && sessionRes.ok) {
+          const sessionData = (await sessionRes.json().catch(() => null)) as {
+            authenticated?: boolean;
+            user?: AppUser;
+            session?: AdminSessionActivity | null;
+          } | null;
+          if (!cancelled && sessionData?.authenticated && sessionData.user) {
+            hasInitializedUserPrefRef.current = false;
+            courseEditedAtRef.current = 0;
+            isAuthenticatedRef.current = true;
+            setIsAuthenticated(true);
+            setCurrentAdminName(sessionData.user.username);
+            setCurrentUserId(sessionData.user.id);
+            setCurrentUserRole(sessionData.user.role === 'admin' ? 'admin' : 'lecturer');
+            if (sessionData.session) {
+              setAdminSessions(prev => [
+                sessionData.session!,
+                ...prev.filter(s => s.id !== sessionData.session!.id),
+              ]);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient boot network errors
+      } finally {
+        if (!cancelled) {
+          setIsRestoringSession(false);
+        }
+      }
     };
-    void loadPublicCfg();
+    void loadBootState();
     return () => { cancelled = true; };
-  }, [isDemoMode]);
+  }, [isDemoMode, token]);
 
   const syncAllCloudState = useCallback(async () => {
     if (isDemoMode) return;
-    const activeToken = authTokenRef.current;
-    if (!isAuthenticated || !activeToken) return;
+    if (!isAuthenticatedRef.current) return;
     try {
       const res = await apiFetch('/api/dashboard/sync', { cache: 'no-store' });
       if (!res.ok) return;
@@ -582,7 +641,7 @@ const MainApp: React.FC = () => {
     } catch {
       // Ignore transient network errors
     }
-  }, [isDemoMode, isAuthenticated, apiFetch]);
+  }, [isDemoMode, apiFetch]);
 
   // Clean up test email verification query parameter (?test_email=verified)
   useEffect(() => {
@@ -593,7 +652,7 @@ const MainApp: React.FC = () => {
 
   // Initial sync + cross-device polling when authenticated
   useEffect(() => {
-    if (isDemoMode || !isAuthenticated || !authToken) return;
+    if (isDemoMode || !isAuthenticated) return;
     const initialTimer = setTimeout(() => {
       void syncAllCloudState();
     }, 0);
@@ -619,11 +678,11 @@ const MainApp: React.FC = () => {
       window.removeEventListener('online', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
-  }, [syncAllCloudState, isAuthenticated, authToken, view, isDemoMode]);
+  }, [syncAllCloudState, isAuthenticated, view, isDemoMode]);
 
   // Activity Heartbeat for currently logged-in user
   useEffect(() => {
-    if (isDemoMode || !isAuthenticated || !authToken) return;
+    if (isDemoMode || !isAuthenticated) return;
 
     const sendHeartbeat = () => {
       void apiFetch('/api/auth/heartbeat', {
@@ -638,7 +697,7 @@ const MainApp: React.FC = () => {
     return () => {
       clearInterval(hbInterval);
     };
-  }, [isAuthenticated, authToken, view, apiFetch, isDemoMode]);
+  }, [isAuthenticated, view, apiFetch, isDemoMode]);
 
   const handleScriptUrlChange = useCallback((nextUrl: string) => {
     const trimmed = nextUrl.trim();
@@ -670,7 +729,7 @@ const MainApp: React.FC = () => {
   }, [apiFetch, scriptSecretFromEnv]);
 
   const saveUserCoursePref = useCallback((nextCourse: string, nextWeek: string) => {
-    if (isDemoMode || !authTokenRef.current) return;
+    if (isDemoMode || !isAuthenticatedRef.current) return;
     void apiFetch('/api/user/preferences', {
       method: 'PUT',
       body: JSON.stringify({ activeCourse: nextCourse, selectedWeek: nextWeek }),
@@ -678,7 +737,7 @@ const MainApp: React.FC = () => {
   }, [apiFetch, isDemoMode]);
 
   const persistCourseToServer = useCallback((course: CourseProfile) => {
-    if (isDemoMode || !authTokenRef.current) return;
+    if (isDemoMode || !isAuthenticatedRef.current) return;
     void apiFetch(`/api/courses/${encodeURIComponent(course.id)}`, {
       method: 'PUT',
       body: JSON.stringify(course),
@@ -907,7 +966,6 @@ const MainApp: React.FC = () => {
     if (
       isDemoMode ||
       !isAuthenticated ||
-      !authToken ||
       view !== 'teacher' ||
       integrationType !== 'google_sheets' ||
       !isSheetScriptConfigured ||
@@ -960,7 +1018,7 @@ const MainApp: React.FC = () => {
       window.removeEventListener('online', handleReturnToTab);
       document.removeEventListener('visibilitychange', handleReturnToTab);
     };
-  }, [isDemoMode, isAuthenticated, authToken, view, integrationType, isSheetScriptConfigured, hasCourses, handleFetchSheetTabs]);
+  }, [isDemoMode, isAuthenticated, view, integrationType, isSheetScriptConfigured, hasCourses, handleFetchSheetTabs]);
 
   const handleCheckSheetTabOwnership = useCallback(async (
     sheetTabs: SheetTabCandidate[]
@@ -1240,7 +1298,7 @@ const MainApp: React.FC = () => {
   }, [apiFetch, isDemoMode, syncAllCloudState]);
 
   const syncKnownStudentsToCloud = useCallback((students: PreRegisteredStudent[], targetCourseName?: string) => {
-    if (!authTokenRef.current) return;
+    if (!isAuthenticatedRef.current) return;
     courseEditedAtRef.current = Date.now();
     const courseLabel = (targetCourseName ?? activeCourseRef.current).trim();
     if (!courseLabel) return;
@@ -1357,7 +1415,7 @@ const MainApp: React.FC = () => {
   }, [checkAndClearForNewDay]);
 
   const fetchFirebaseLiveAttendance = useCallback(async () => {
-    if (isDemoMode || view !== 'teacher' || !isAuthenticated || !authTokenRef.current) return;
+    if (isDemoMode || view !== 'teacher' || !isAuthenticatedRef.current) return;
     const cid = resolveCourseId(activeCourse || '');
     if (!activeCourse.trim() && !cid && currentUserRole !== 'admin') {
       setAttendanceList([]);
@@ -1385,7 +1443,7 @@ const MainApp: React.FC = () => {
     } catch {
       console.warn('Polling failed');
     }
-  }, [isDemoMode, view, isAuthenticated, activeCourse, currentUserRole, apiFetch, resolveCourseId]);
+  }, [isDemoMode, view, activeCourse, currentUserRole, apiFetch, resolveCourseId]);
 
   useEffect(() => {
     if (!isDemoMode && view === 'teacher' && isAuthenticated) {
@@ -1444,7 +1502,10 @@ const MainApp: React.FC = () => {
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SmartAttendance',
+        },
         credentials: 'same-origin',
         cache: 'no-store',
         body: JSON.stringify({ usernameOrEmail, password }),
@@ -1479,7 +1540,7 @@ const MainApp: React.FC = () => {
         };
       }
 
-      if (!res.ok || !data?.success || !data?.token || !data?.user) {
+      if (!res.ok || !data?.success || !data?.user) {
         return {
           success: false,
           requiresActivationPin: Boolean(data?.requiresActivationPin),
@@ -1492,8 +1553,10 @@ const MainApp: React.FC = () => {
       hasInitializedUserPrefRef.current = false;
       courseEditedAtRef.current = 0;
       setNeedsAdminSetup(false);
-      authTokenRef.current = data.token;
-      setAuthToken(data.token);
+      const nextToken = data.token || '';
+      authTokenRef.current = nextToken;
+      setAuthToken(nextToken);
+      isAuthenticatedRef.current = true;
       setIsAuthenticated(true);
       setCurrentAdminName(data.user.username);
       setCurrentUserId(data.user.id);
@@ -1521,7 +1584,10 @@ const MainApp: React.FC = () => {
     try {
       const res = await fetch('/api/auth/setup-admin', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SmartAttendance',
+        },
         credentials: 'same-origin',
         cache: 'no-store',
         body: JSON.stringify(params),
@@ -1533,7 +1599,7 @@ const MainApp: React.FC = () => {
         user?: AppUser;
         session?: AdminSessionActivity;
       }>(res);
-      if (!res.ok || !data?.success || !data?.token || !data?.user) {
+      if (!res.ok || !data?.success || !data?.user) {
         return {
           success: false,
           message: data?.message || 'Could not initialize administrator account.',
@@ -1542,8 +1608,10 @@ const MainApp: React.FC = () => {
       hasInitializedUserPrefRef.current = false;
       courseEditedAtRef.current = 0;
       setNeedsAdminSetup(false);
-      authTokenRef.current = data.token;
-      setAuthToken(data.token);
+      const nextToken = data.token || '';
+      authTokenRef.current = nextToken;
+      setAuthToken(nextToken);
+      isAuthenticatedRef.current = true;
       setIsAuthenticated(true);
       setCurrentAdminName(data.user.username);
       setCurrentUserId(data.user.id);
@@ -1701,7 +1769,10 @@ const MainApp: React.FC = () => {
     try {
       const res = await fetch('/api/auth/activate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SmartAttendance',
+        },
         credentials: 'same-origin',
         cache: 'no-store',
         body: JSON.stringify({ usernameOrEmail, pin, challengeToken }),
@@ -1714,12 +1785,14 @@ const MainApp: React.FC = () => {
         session?: AdminSessionActivity;
       }>(res);
 
-      if (res.ok && data?.success && data?.token && data?.user) {
+      if (res.ok && data?.success && data?.user && (data?.token || challengeToken)) {
         hasInitializedUserPrefRef.current = false;
         courseEditedAtRef.current = 0;
         setNeedsAdminSetup(false);
-        authTokenRef.current = data.token;
-        setAuthToken(data.token);
+        const nextToken = data.token || '';
+        authTokenRef.current = nextToken;
+        setAuthToken(nextToken);
+        isAuthenticatedRef.current = true;
         setIsAuthenticated(true);
         setCurrentAdminName(data.user.username);
         setCurrentUserId(data.user.id);
@@ -2121,12 +2194,16 @@ const MainApp: React.FC = () => {
         return { success: false, message: 'Attendance already recorded for this student ID.' };
       }
       try {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (isKioskMode && authToken) {
-          headers.Authorization = `Bearer ${authToken}`;
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SmartAttendance',
+        };
+        if (isKioskMode && authTokenRef.current) {
+          headers.Authorization = `Bearer ${authTokenRef.current}`;
         }
         const res = await fetch('/api/student/checkin', {
           method: 'POST',
+          credentials: 'same-origin',
           headers,
           body: JSON.stringify({
             name,
@@ -2136,6 +2213,7 @@ const MainApp: React.FC = () => {
             courseName,
             courseId: overrideCourseId || effectiveStudentCourseId || resolveCourseId(courseName) || '',
             week: targetWeek,
+            kioskMode: isKioskMode,
             checkinToken,
             pin,
             deviceNonce: getOrCreateStudentDeviceNonce(),
@@ -2711,6 +2789,13 @@ const MainApp: React.FC = () => {
               onRequestAccountDeletion={handleRequestAccountDeletion}
               onIssueQrToken={handleIssueQrToken}
             />
+          </div>
+        ) : isRestoringSession ? (
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="flex flex-col items-center gap-3 bg-white px-8 py-6 rounded-3xl shadow-sm border border-gray-100">
+              <div className="w-8 h-8 border-4 border-brand-primary border-t-transparent rounded-full animate-spin" />
+              <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">Restoring Session...</p>
+            </div>
           </div>
         ) : (
           <LoginView

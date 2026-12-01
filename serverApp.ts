@@ -20,6 +20,7 @@ import { validateSignupPassword } from './utils/passwordPolicy.ts';
 import { detectSharedPlatformFromMetadata } from './utils/qrSecurity.ts';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_COOKIE_NAME = 'sa_session';
 const ACTIVATION_PIN_EXPIRY_MS = 24 * 60 * 60 * 1000;
 
 const loadLocalEnvIfPresent = () => {
@@ -1225,13 +1226,28 @@ async function syncRecordsToAirtable(
   }
 }
 
-function createRateLimiter(options: { windowMs: number; max: number; keyPrefix: string }) {
+function createRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  keyPrefix: string;
+  keySuffix?: (req: Request) => string;
+  skip?: (req: Request) => boolean;
+}) {
   const hits = new Map<string, number[]>();
   return (req: Request, res: Response, next: NextFunction): void => {
+    if (options.skip?.(req)) {
+      next();
+      return;
+    }
     const now = Date.now();
     const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
     const ip = fwd || req.ip || req.socket?.remoteAddress || 'unknown';
-    const key = `${options.keyPrefix}:${ip}`;
+    const suffix = options.keySuffix ? options.keySuffix(req) : ip;
+    if (!suffix) {
+      next();
+      return;
+    }
+    const key = `${options.keyPrefix}:${suffix}`;
     const cutoff = now - options.windowMs;
     const recent = (hits.get(key) || []).filter((ts) => ts > cutoff);
     if (recent.length >= options.max) {
@@ -1246,7 +1262,7 @@ function createRateLimiter(options: { windowMs: number; max: number; keyPrefix: 
     }
     recent.push(now);
     hits.set(key, recent);
-    if (hits.size > 2000) {
+    if (hits.size > 4000) {
       for (const [entryKey, timestamps] of hits.entries()) {
         if (!timestamps.some((ts) => ts > cutoff)) {
           hits.delete(entryKey);
@@ -1847,10 +1863,87 @@ async function createActivationNotifications(
   return { adminNotification, userNotification };
 }
 
-async function verifyBearerSession(
-  authHeader: string
-): Promise<{ auth: AuthTokenPayload; errorStatus?: number; errorMessage?: string }> {
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+function parseCookies(cookieHeader: string): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return Boolean(req.secure || fwdProto === 'https');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const base = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly`;
+  const cookieValue = isHttpsRequest(req)
+    ? `${base}; Secure; SameSite=None; Partitioned`
+    : `${base}; SameSite=Lax`;
+  res.append('Set-Cookie', cookieValue);
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const base = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly`;
+  const cookieValue = isHttpsRequest(req)
+    ? `${base}; Secure; SameSite=None; Partitioned`
+    : `${base}; SameSite=Lax`;
+  res.append('Set-Cookie', cookieValue);
+}
+
+function isValidCookieMutationRequest(req: Request): boolean {
+  const xRequestedWith = String(req.headers['x-requested-with'] || '').trim();
+  if (xRequestedWith !== 'SmartAttendance') {
+    return false;
+  }
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const origin = String(req.headers.origin || '').trim();
+  if (origin) {
+    if (origin === 'null') return false;
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (expectedHost && originHost !== expectedHost) return false;
+    } catch {
+      return false;
+    }
+  } else {
+    const referer = String(req.headers.referer || req.headers.referrer || '').trim();
+    if (referer) {
+      try {
+        const refHost = new URL(referer).host.toLowerCase();
+        if (expectedHost && refHost !== expectedHost) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function verifySessionTokenWithRecord(
+  token: string
+): Promise<{
+  auth: AuthTokenPayload;
+  userRecord?: NormalizedStoredUser;
+  sessionRecord?: AdminSessionActivity | null;
+  errorStatus?: number;
+  errorMessage?: string;
+}> {
   if (!token) {
     return { auth: undefined as unknown as AuthTokenPayload, errorStatus: 401, errorMessage: 'Authentication required.' };
   }
@@ -1903,6 +1996,8 @@ async function verifyBearerSession(
         ...payload,
         role: userRecord.username.toLowerCase() === 'admin' ? 'admin' : userRecord.role || payload.role,
       },
+      userRecord,
+      sessionRecord,
     };
   } catch {
     return {
@@ -1913,10 +2008,50 @@ async function verifyBearerSession(
   }
 }
 
+async function verifySessionRequest(
+  req: Request
+): Promise<{
+  auth: AuthTokenPayload;
+  viaCookie: boolean;
+  userRecord?: NormalizedStoredUser;
+  sessionRecord?: AdminSessionActivity | null;
+  errorStatus?: number;
+  errorMessage?: string;
+}> {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    const res = await verifySessionTokenWithRecord(authHeader.slice(7).trim());
+    return { ...res, viaCookie: false };
+  }
+  const cookies = parseCookies(String(req.headers.cookie || ''));
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+  if (!cookieToken) {
+    return {
+      auth: undefined as unknown as AuthTokenPayload,
+      viaCookie: false,
+      errorStatus: 401,
+      errorMessage: 'Authentication required.',
+    };
+  }
+  const res = await verifySessionTokenWithRecord(cookieToken);
+  return { ...res, viaCookie: true };
+}
+
 async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
-  const verified = await verifyBearerSession(String(req.headers.authorization || ''));
+  const verified = await verifySessionRequest(req);
   if (verified.errorStatus || !verified.auth) {
+    if (verified.viaCookie && verified.errorStatus === 401) {
+      clearSessionCookie(req, res);
+    }
     res.status(verified.errorStatus || 401).json({ error: verified.errorMessage || 'Authentication required.' });
+    return;
+  }
+  if (
+    verified.viaCookie &&
+    !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase()) &&
+    !isValidCookieMutationRequest(req)
+  ) {
+    res.status(403).json({ error: 'Cross-origin cookie request blocked.' });
     return;
   }
   req.auth = verified.auth;
@@ -2017,6 +2152,7 @@ async function resolveRosterForCourse(params: {
 
 export function createApiApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -2034,7 +2170,23 @@ export function createApiApp(): express.Express {
   app.use(express.json({ limit: '5mb' }));
 
   const authLimiter = createRateLimiter({ windowMs: 5 * 60 * 1000, max: 15, keyPrefix: 'auth' });
-  const qrLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120, keyPrefix: 'qr' });
+  const qrIpLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 600, keyPrefix: 'qr-ip' });
+  const qrDeviceLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 25,
+    keyPrefix: 'qr-dev',
+    skip: (req) => {
+      if (String(req.headers.authorization || '').startsWith('Bearer ') || req.body?.kioskMode === true) {
+        return true;
+      }
+      const nonce = typeof req.body?.deviceNonce === 'string' ? req.body.deviceNonce.trim() : '';
+      return nonce.length < 16;
+    },
+    keySuffix: (req) => {
+      const nonce = typeof req.body?.deviceNonce === 'string' ? req.body.deviceNonce.trim() : '';
+      return nonce ? crypto.createHash('sha256').update(nonce).digest('hex').slice(0, 24) : '';
+    },
+  });
 
   // Ensure admin record and runtime HMAC secret exist
   void getAuthSecret().catch(() => { /* ignore */ });
@@ -2062,6 +2214,24 @@ export function createApiApp(): express.Express {
         needsAdminSetup: false,
       });
     }
+  });
+
+  // 1a. Session Restoration from HttpOnly Cookie (without exposing raw token to JS)
+  app.get('/api/auth/session', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const verified = await verifySessionRequest(req);
+    if (verified.errorStatus || !verified.auth || !verified.userRecord) {
+      if (verified.viaCookie && verified.errorStatus === 401) {
+        clearSessionCookie(req, res);
+      }
+      res.json({ authenticated: false });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      user: sanitizeUser({ ...verified.userRecord, role: verified.auth.role }),
+      session: verified.sessionRecord || null,
+    });
   });
 
   // 1b. First-Run Admin Account Setup (Only succeeds when no admin credentials exist yet)
@@ -2132,6 +2302,7 @@ export function createApiApp(): express.Express {
         exp: now + SESSION_TTL_MS,
       });
 
+      setSessionCookie(req, res, token);
       res.json({
         success: true,
         token,
@@ -2238,6 +2409,7 @@ export function createApiApp(): express.Express {
         exp: now + SESSION_TTL_MS,
       });
 
+      setSessionCookie(req, res, token);
       res.json({
         success: true,
         token,
@@ -2477,6 +2649,7 @@ export function createApiApp(): express.Express {
           exp: now + SESSION_TTL_MS,
         });
 
+        setSessionCookie(req, res, token);
         res.json({
           success: true,
           token,
@@ -2848,6 +3021,7 @@ export function createApiApp(): express.Express {
         }).catch(() => { /* ignore */ }),
       ]);
     }
+    clearSessionCookie(req, res);
     res.json({ success: true });
   });
 
@@ -2974,7 +3148,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/qr/verify', qrLimiter, async (req: Request, res: Response) => {
+  app.post('/api/qr/verify', qrIpLimiter, qrDeviceLimiter, async (req: Request, res: Response) => {
     try {
       const platformCheck = detectSharedPlatformFromMetadata({
         userAgent: String(req.headers['user-agent'] || ''),
@@ -3087,7 +3261,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/student/checkin', qrLimiter, async (req: Request, res: Response) => {
+  app.post('/api/student/checkin', qrIpLimiter, qrDeviceLimiter, async (req: Request, res: Response) => {
     try {
       const name = String(req.body?.name || '').trim();
       const studentId = String(req.body?.studentId || '').trim();
@@ -3104,12 +3278,20 @@ export function createApiApp(): express.Express {
       // Check if an authenticated lecturer/admin is submitting via Tablet / Kiosk Mode
       let kioskAuth: AuthTokenPayload | null = null;
       const authHeader = String(req.headers.authorization || '');
-      if (authHeader.startsWith('Bearer ')) {
-        const verified = await verifyBearerSession(authHeader);
+      const wantsKioskSession = authHeader.startsWith('Bearer ') || req.body?.kioskMode === true;
+      if (wantsKioskSession) {
+        const verified = await verifySessionRequest(req);
         if (verified.errorStatus || !verified.auth) {
           res.status(verified.errorStatus || 401).json({
             success: false,
             message: verified.errorMessage || 'Session expired or revoked.',
+          });
+          return;
+        }
+        if (verified.viaCookie && !isValidCookieMutationRequest(req)) {
+          res.status(403).json({
+            success: false,
+            message: 'Cross-origin cookie request blocked.',
           });
           return;
         }

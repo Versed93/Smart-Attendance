@@ -12,6 +12,7 @@
     "start": "node server.ts",
     "build": "vite build && esbuild api/_entry.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.mjs",
     "lint": "eslint .",
+    "test": "vitest run",
     "preview": "vite preview --host"
   },
   "dependencies": {
@@ -30,14 +31,17 @@
     "@types/qrcode": "^1.5.5",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
+    "@types/supertest": "^7.2.1",
     "@vitejs/plugin-react": "^4.3.1",
     "eslint": "^9.10.0",
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.5.2",
     "globals": "^15.15.0",
+    "supertest": "^7.3.2",
     "typescript": "^5.5.3",
     "typescript-eslint": "^8.56.1",
     "vite": "^5.4.1",
-    "vite-plugin-pwa": "^2.0.0"
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "2.1.9"
   }
 }

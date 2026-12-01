@@ -25,6 +25,8 @@ export interface ClassroomDisplayProps {
   classroomPin?: string;
   pinDisplayMode?: 'hidden' | 'flash' | 'visible';
   pinVisibleUntil?: number;
+  checkedInCount?: number;
+  totalStudentsCount?: number;
   onClose: () => void;
   onToggleFullscreen?: () => void;
   isFullscreen?: boolean;
@@ -42,6 +44,8 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
   classroomPin = '',
   pinDisplayMode = 'hidden',
   pinVisibleUntil = 0,
+  checkedInCount,
+  totalStudentsCount,
   onClose,
   onToggleFullscreen,
   isFullscreen = false,
@@ -244,6 +248,20 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
             >
               {selectedWeek.replace(/^W(\d+)$/i, 'WEEK $1')}
             </span>
+            {typeof checkedInCount === 'number' && (
+              <span
+                className="font-bold uppercase tracking-widest rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 leading-none tabular-nums"
+                style={{
+                  fontSize: 'clamp(0.625rem, min(2vw, 1.4dvh), 0.75rem)',
+                  padding: isTinyHeight ? '5px 12px' : '8px 16px',
+                }}
+              >
+                Checked In: {checkedInCount}
+                {typeof totalStudentsCount === 'number' && totalStudentsCount > 0
+                  ? ` / ${totalStudentsCount}`
+                  : ''}
+              </span>
+            )}
             {pinRequired && (() => {
               const nowMs = currentTime.getTime();
               const flashRemaining = pinDisplayMode === 'flash' ? Math.ceil((pinVisibleUntil - nowMs) / 1000) : 0;
@@ -543,6 +561,8 @@ export const StandaloneClassroomView: React.FC = () => {
       classroomPin={effectivePin || ''}
       pinDisplayMode={syncState.pinDisplayMode || 'hidden'}
       pinVisibleUntil={syncState.pinVisibleUntil || 0}
+      checkedInCount={syncState.checkedInCount}
+      totalStudentsCount={syncState.totalStudentsCount}
       onClose={handleCloseWindow}
       onToggleFullscreen={handleToggleFullscreen}
       isFullscreen={isFullscreen}

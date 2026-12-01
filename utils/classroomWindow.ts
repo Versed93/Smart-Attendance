@@ -36,6 +36,8 @@ export interface ClassroomSyncPayload {
   classroomPin?: string;
   pinDisplayMode?: 'hidden' | 'flash' | 'visible';
   pinVisibleUntil?: number;
+  checkedInCount?: number;
+  totalStudentsCount?: number;
   updatedAt: number;
 }
 

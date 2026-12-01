@@ -1744,6 +1744,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         classroomPin: signedQrState?.pin || '',
         pinDisplayMode,
         pinVisibleUntil,
+        checkedInCount: stats.present,
+        totalStudentsCount: stats.total,
         updatedAt: Date.now(),
         ...overrides,
       };
@@ -1763,6 +1765,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       pinRequired,
       pinDisplayMode,
       pinVisibleUntil,
+      stats.present,
+      stats.total,
     ]
   );
 
@@ -2023,6 +2027,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         classroomPin={signedQrState?.pin || ''}
         pinDisplayMode={pinDisplayMode}
         pinVisibleUntil={pinVisibleUntil}
+        checkedInCount={stats.present}
+        totalStudentsCount={stats.total}
         onClose={() => void toggleClassroomView('teacher')}
         onToggleFullscreen={() => {
           if (document.fullscreenElement) {
