@@ -15,6 +15,15 @@ interface CloudIntegrationSettingsProps {
   integrationType?: 'google_sheets' | 'airtable' | 'firebase';
   onIntegrationTypeChange?: (type: 'google_sheets' | 'airtable' | 'firebase') => void;
   firebaseDatabaseUrl?: string;
+  airtableConfigured?: boolean;
+  airtableFromEnv?: boolean;
+  airtableBaseId?: string;
+  airtableTableName?: string;
+  onSaveAirtableConfig?: (params: {
+    airtableToken?: string;
+    airtableBaseId: string;
+    airtableTableName: string;
+  }) => Promise<boolean> | boolean;
   isAdmin?: boolean;
 }
 
@@ -33,25 +42,25 @@ export const CloudIntegrationSettings: React.FC<CloudIntegrationSettingsProps> =
   integrationType: propIntegrationType,
   onIntegrationTypeChange,
   firebaseDatabaseUrl,
+  airtableConfigured = false,
+  airtableFromEnv = false,
+  airtableBaseId: propAirtableBaseId = '',
+  airtableTableName: propAirtableTableName = 'Attendance',
+  onSaveAirtableConfig,
   isAdmin = true,
 }) => {
-  const isDemoSandbox = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === '1';
-  const [localIntegrationType, setLocalIntegrationType] = useState<'google_sheets' | 'airtable' | 'firebase'>(() => {
-      if (isDemoSandbox) return 'google_sheets';
-      return (localStorage.getItem('attendance-integration-type') as 'google_sheets' | 'airtable' | 'firebase') || 'google_sheets';
-  });
+  const [localIntegrationType, setLocalIntegrationType] = useState<'google_sheets' | 'airtable' | 'firebase'>('google_sheets');
   const integrationType = propIntegrationType ?? localIntegrationType;
   const setIntegrationType = (next: 'google_sheets' | 'airtable' | 'firebase') => {
       setLocalIntegrationType(next);
-      if (!isDemoSandbox) {
-        localStorage.setItem('attendance-integration-type', next);
-      }
       onIntegrationTypeChange?.(next);
   };
 
-  const [airtableToken, setAirtableToken] = useState(() => (isDemoSandbox ? '' : localStorage.getItem('airtable-token') || ''));
-  const [airtableBaseId, setAirtableBaseId] = useState(() => (isDemoSandbox ? '' : localStorage.getItem('airtable-base-id') || ''));
-  const [airtableTableName, setAirtableTableName] = useState(() => (isDemoSandbox ? 'Attendance' : localStorage.getItem('airtable-table-name') || 'Attendance'));
+  const [airtableToken, setAirtableToken] = useState('');
+  const [airtableBaseId, setAirtableBaseId] = useState(propAirtableBaseId || '');
+  const [airtableTableName, setAirtableTableName] = useState(propAirtableTableName || 'Attendance');
+  const [airtableStatus, setAirtableStatus] = useState('');
+  const [isSavingAirtable, setIsSavingAirtable] = useState(false);
 
   const [status, setStatus] = useState('');
   const [copied, setCopied] = useState(false);
@@ -62,6 +71,14 @@ export const CloudIntegrationSettings: React.FC<CloudIntegrationSettingsProps> =
   useEffect(() => {
     setSecretInput(scriptSecret);
   }, [scriptSecret]);
+
+  useEffect(() => {
+    setAirtableBaseId(propAirtableBaseId || '');
+  }, [propAirtableBaseId]);
+
+  useEffect(() => {
+    setAirtableTableName(propAirtableTableName || 'Attendance');
+  }, [propAirtableTableName]);
 
   const activeSecretForScript = (secretInput || scriptSecret || '').trim();
   const escapedSecretForScript = activeSecretForScript.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -94,7 +111,7 @@ export const CloudIntegrationSettings: React.FC<CloudIntegrationSettingsProps> =
     );
   };
 
-  const appScriptCode = `var SCRIPT_SECRET = "${escapedSecretForScript}"; // Recommended: Set here OR in Apps Script Project Settings -> Script Properties as SCRIPT_SECRET
+  const appScriptCode = `var SCRIPT_SECRET = "${escapedSecretForScript}"; // REQUIRED: Set here OR in Apps Script Project Settings -> Script Properties as SCRIPT_SECRET
 
 function getExpectedSecret_() {
   var prop = "";
@@ -104,11 +121,30 @@ function getExpectedSecret_() {
   return String(prop || SCRIPT_SECRET || "").trim();
 }
 
-function isAuthorizedRequest_(e) {
+function escapeGasHtml_(val) {
+  return String(val == null ? "" : val)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isAuthorizedRequest_(e, parsedBody) {
   var expected = getExpectedSecret_();
-  if (!expected) return true;
-  var provided = (e && e.parameter && e.parameter.key) ? String(e.parameter.key).trim() : "";
-  return provided !== "" && provided === expected;
+  if (!expected) return false; // Fail closed when no secret key is configured
+  var provided = "";
+  if (e && e.parameter && e.parameter.key) {
+    provided = String(e.parameter.key).trim();
+  } else if (parsedBody && !Array.isArray(parsedBody) && parsedBody._secret) {
+    provided = String(parsedBody._secret).trim();
+  }
+  if (!provided || provided.length !== expected.length) return false;
+  var diff = 0;
+  for (var i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 function getAttendanceCellStyle_(statusValue, reasonValue) {
@@ -199,10 +235,10 @@ function applyAttendanceCellStyle_(cell, statusValue, reasonValue) {
 
 function doGet(e) {
   try {
-    if (!isAuthorizedRequest_(e)) {
+    if (!isAuthorizedRequest_(e, null)) {
       return ContentService.createTextOutput(JSON.stringify({
         success: false,
-        error: "Unauthorized: Invalid Apps Script secret key."
+        error: "Unauthorized: Invalid or missing Apps Script secret key."
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -289,13 +325,22 @@ function doGet(e) {
 }
 
 function doPost(e) {
-  if (!isAuthorizedRequest_(e)) {
+  var rawBody = (e && e.postData && e.postData.contents) ? String(e.postData.contents) : "";
+  var data = null;
+  if (rawBody) {
+    try {
+      data = JSON.parse(rawBody);
+    } catch (parseErr) {
+      return ContentService.createTextOutput(JSON.stringify({success: false, error: "Invalid JSON"})).setMimeType(ContentService.MimeType.JSON);
+    }
+  }
+  if (!isAuthorizedRequest_(e, data)) {
     return ContentService.createTextOutput(JSON.stringify({
       success: false,
-      error: "Unauthorized: Invalid Apps Script secret key."
+      error: "Unauthorized: Invalid or missing Apps Script secret key."
     })).setMimeType(ContentService.MimeType.JSON);
   }
-  if (!e || !e.postData || !e.postData.contents) {
+  if (!data) {
     return ContentService.createTextOutput(JSON.stringify({success: false, error: "No data"})).setMimeType(ContentService.MimeType.JSON);
   }
   
@@ -305,7 +350,6 @@ function doPost(e) {
   }
   
   try {
-    var data = JSON.parse(e.postData.contents);
     if (data && !Array.isArray(data) && data.action === "SYNC_QUEUE") {
       return ContentService.createTextOutput(JSON.stringify({success: true, message: "Sync acknowledged"})).setMimeType(ContentService.MimeType.JSON);
     }
@@ -329,7 +373,7 @@ function doPost(e) {
           to: toEmail,
           subject: "Your Smart Attendance Account Is Approved — Activation PIN",
           body: "Hello " + username + ",\\n\\nGood news! Your Smart QR Attendance account has been approved by the Administrator.\\n\\nYour 6-digit Activation PIN is: " + activationPin + "\\n\\nHow to complete activation:\\n1. Open the Smart Attendance Sign In page and log in with your User Name and Password first.\\n2. Key in this 6-digit Activation PIN when prompted to complete activation and start using your account.\\n\\n" + expiryLine,
-          htmlBody: "<div style='font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:12px;'><h2 style='color:#111827;margin-bottom:8px;'>Account Approved — Activation PIN</h2><p style='color:#4b5563;font-size:14px;'>Hello <strong>" + username + "</strong>,</p><p style='color:#4b5563;font-size:14px;'>Your Smart QR Attendance account has been approved by the Administrator. Sign in with your User Name and Password first, then key in this 6-digit Activation PIN when prompted to complete activation and access your account:</p><div style='margin:20px 0;padding:14px 20px;background:#eef2ff;border:2px solid #c7d2fe;border-radius:12px;text-align:center;font-family:monospace;font-size:28px;font-weight:900;letter-spacing:0.25em;color:#3730a3;'>" + activationPin + "</div><p style='color:#b45309;background:#fffbeb;border:1px solid #fde68a;padding:10px 12px;border-radius:8px;font-size:12px;font-weight:bold;'>" + expiryLine + "</p></div>"
+          htmlBody: "<div style='font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:12px;'><h2 style='color:#111827;margin-bottom:8px;'>Account Approved — Activation PIN</h2><p style='color:#4b5563;font-size:14px;'>Hello <strong>" + escapeGasHtml_(username) + "</strong>,</p><p style='color:#4b5563;font-size:14px;'>Your Smart QR Attendance account has been approved by the Administrator. Sign in with your User Name and Password first, then key in this 6-digit Activation PIN when prompted to complete activation and access your account:</p><div style='margin:20px 0;padding:14px 20px;background:#eef2ff;border:2px solid #c7d2fe;border-radius:12px;text-align:center;font-family:monospace;font-size:28px;font-weight:900;letter-spacing:0.25em;color:#3730a3;'>" + escapeGasHtml_(activationPin) + "</div><p style='color:#b45309;background:#fffbeb;border:1px solid #fde68a;padding:10px 12px;border-radius:8px;font-size:12px;font-weight:bold;'>" + escapeGasHtml_(expiryLine) + "</p></div>"
         });
       } else if (targetAdminEmail && !activationUrl && !activationPin) {
         MailApp.sendEmail({
@@ -376,7 +420,7 @@ function doPost(e) {
           to: rpEmail,
           subject: "Smart Attendance — Password Reset Verification PIN",
           body: "Hello " + rpUser + ",\\n\\nWe received a request to reset your Smart QR Attendance password.\\n\\nYour 6-digit Password Reset PIN is: " + rpPin + "\\n\\nEnter this PIN along with your new strong password on the Forgot Password screen.\\n\\n" + rpExpiryLine + "\\n\\nIf you did not request a password reset, you can safely ignore this email.",
-          htmlBody: "<div style='font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:12px;'><h2 style='color:#111827;margin-bottom:8px;'>Password Reset Verification PIN</h2><p style='color:#4b5563;font-size:14px;'>Hello <strong>" + rpUser + "</strong>,</p><p style='color:#4b5563;font-size:14px;'>Use this 6-digit Password Reset PIN on the Smart Attendance Forgot Password screen to set a new password:</p><div style='margin:20px 0;padding:14px 20px;background:#eef2ff;border:2px solid #c7d2fe;border-radius:12px;text-align:center;font-family:monospace;font-size:28px;font-weight:900;letter-spacing:0.25em;color:#3730a3;'>" + rpPin + "</div><p style='color:#b45309;background:#fffbeb;border:1px solid #fde68a;padding:10px 12px;border-radius:8px;font-size:12px;font-weight:bold;'>" + rpExpiryLine + "</p><p style='color:#6b7280;font-size:12px;margin-top:12px;'>If you did not request this reset, you can safely ignore this message.</p></div>"
+          htmlBody: "<div style='font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:20px;border:1px solid #e5e7eb;border-radius:12px;'><h2 style='color:#111827;margin-bottom:8px;'>Password Reset Verification PIN</h2><p style='color:#4b5563;font-size:14px;'>Hello <strong>" + escapeGasHtml_(rpUser) + "</strong>,</p><p style='color:#4b5563;font-size:14px;'>Use this 6-digit Password Reset PIN on the Smart Attendance Forgot Password screen to set a new password:</p><div style='margin:20px 0;padding:14px 20px;background:#eef2ff;border:2px solid #c7d2fe;border-radius:12px;text-align:center;font-family:monospace;font-size:28px;font-weight:900;letter-spacing:0.25em;color:#3730a3;'>" + escapeGasHtml_(rpPin) + "</div><p style='color:#b45309;background:#fffbeb;border:1px solid #fde68a;padding:10px 12px;border-radius:8px;font-size:12px;font-weight:bold;'>" + escapeGasHtml_(rpExpiryLine) + "</p><p style='color:#6b7280;font-size:12px;margin-top:12px;'>If you did not request this reset, you can safely ignore this message.</p></div>"
         });
       }
 
@@ -550,18 +594,6 @@ function authorizeMail() {
   var quota = MailApp.getRemainingDailyQuota();
   Logger.log("MailApp authorized! Remaining daily quota: " + quota);
 }`;
-
-  useEffect(() => {
-      if (isDemoSandbox) return;
-      localStorage.setItem('attendance-integration-type', integrationType);
-  }, [integrationType, isDemoSandbox]);
-
-  useEffect(() => {
-      if (isDemoSandbox) return;
-      localStorage.setItem('airtable-token', airtableToken);
-      localStorage.setItem('airtable-base-id', airtableBaseId);
-      localStorage.setItem('airtable-table-name', airtableTableName);
-  }, [airtableToken, airtableBaseId, airtableTableName, isDemoSandbox]);
 
   return (
     <div className="bg-white p-4 sm:p-6 rounded-3xl border-2 border-gray-100 space-y-6">
@@ -738,33 +770,47 @@ function authorizeMail() {
           </div>
       )}
 
-      {integrationType === 'airtable' && (
+      {integrationType === 'airtable' && isAdmin && (
           <div className="space-y-4 animate-in fade-in">
-              <div className="p-4 bg-blue-50 rounded-2xl border border-blue-100 flex items-start gap-3">
-                  <div className="bg-blue-100 p-1.5 rounded-lg text-blue-600 shrink-0">ℹ️</div>
-                  <p className="text-[10px] text-blue-800 leading-relaxed font-bold uppercase">
-                      Create a Personal Access Token in Airtable with 'data.records:write' scope.
-                  </p>
+              <div className="p-4 bg-blue-50 rounded-2xl border border-blue-100 flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                      <div className="bg-blue-100 p-1.5 rounded-lg text-blue-600 shrink-0">ℹ️</div>
+                      <p className="text-[10px] text-blue-800 leading-relaxed font-bold uppercase">
+                          Airtable credentials are stored and synced server-side. Create a Personal Access Token with &apos;data.records:write&apos; scope (or set AIRTABLE_TOKEN / AIRTABLE_BASE_ID env vars).
+                      </p>
+                  </div>
+                  <span className={`text-[9px] font-bold px-2.5 py-1 rounded-full uppercase tracking-wider shrink-0 ${
+                      airtableConfigured
+                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                          : 'bg-amber-100 text-amber-800 border border-amber-200'
+                  }`}>
+                      {airtableFromEnv ? 'Configured (Env Var)' : airtableConfigured ? 'Configured' : 'Not Configured'}
+                  </span>
               </div>
-              <div>
-                  <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1 ml-1">Personal Access Token</label>
-                  <input 
-                      type="password" 
-                      value={airtableToken} 
-                      onChange={(e) => setAirtableToken(e.target.value)} 
-                      placeholder="pat..." 
-                      className="w-full border-2 border-gray-50 bg-gray-50/50 rounded-2xl p-4 text-xs font-bold outline-none focus:bg-white focus:border-brand-primary transition-all" 
-                  />
-              </div>
+              {!airtableFromEnv && (
+                <div>
+                    <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1 ml-1">
+                      Personal Access Token {airtableConfigured ? '(Leave blank to keep saved token)' : ''}
+                    </label>
+                    <input 
+                        type="password" 
+                        value={airtableToken} 
+                        onChange={(e) => setAirtableToken(e.target.value)} 
+                        placeholder={airtableConfigured ? '•••••••••••••••• (saved on server)' : 'pat...'} 
+                        className="w-full border-2 border-gray-50 bg-gray-50/50 rounded-2xl p-4 text-xs font-bold outline-none focus:bg-white focus:border-brand-primary transition-all" 
+                    />
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                       <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1 ml-1">Base ID</label>
                       <input 
                           type="text" 
                           value={airtableBaseId} 
+                          disabled={airtableFromEnv}
                           onChange={(e) => setAirtableBaseId(e.target.value)} 
                           placeholder="app..." 
-                          className="w-full border-2 border-gray-50 bg-gray-50/50 rounded-2xl p-4 text-xs font-bold outline-none focus:bg-white focus:border-brand-primary transition-all" 
+                          className={`w-full border-2 border-gray-50 rounded-2xl p-4 text-xs font-bold outline-none transition-all ${airtableFromEnv ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : 'bg-gray-50/50 focus:bg-white focus:border-brand-primary'}`} 
                       />
                   </div>
                   <div>
@@ -772,12 +818,46 @@ function authorizeMail() {
                       <input 
                           type="text" 
                           value={airtableTableName} 
+                          disabled={airtableFromEnv}
                           onChange={(e) => setAirtableTableName(e.target.value)} 
                           placeholder="Attendance" 
-                          className="w-full border-2 border-gray-50 bg-gray-50/50 rounded-2xl p-4 text-xs font-bold outline-none focus:bg-white focus:border-brand-primary transition-all" 
+                          className={`w-full border-2 border-gray-50 rounded-2xl p-4 text-xs font-bold outline-none transition-all ${airtableFromEnv ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : 'bg-gray-50/50 focus:bg-white focus:border-brand-primary'}`} 
                       />
                   </div>
               </div>
+              {!airtableFromEnv && onSaveAirtableConfig && (
+                <div className="flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    disabled={isSavingAirtable}
+                    onClick={async () => {
+                      setIsSavingAirtable(true);
+                      setAirtableStatus('');
+                      try {
+                        const ok = await onSaveAirtableConfig({
+                          ...(airtableToken.trim() ? { airtableToken: airtableToken.trim() } : {}),
+                          airtableBaseId: airtableBaseId.trim(),
+                          airtableTableName: airtableTableName.trim() || 'Attendance',
+                        });
+                        if (ok) {
+                          setAirtableToken('');
+                          setAirtableStatus('Airtable configuration saved securely on server.');
+                        } else {
+                          setAirtableStatus('Failed to save Airtable configuration.');
+                        }
+                      } finally {
+                        setIsSavingAirtable(false);
+                      }
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-[10px] font-bold uppercase tracking-wider transition-all disabled:opacity-50"
+                  >
+                    {isSavingAirtable ? 'Saving...' : 'Save Airtable Settings'}
+                  </button>
+                  {airtableStatus && (
+                    <span className="text-[10px] font-bold text-indigo-700">{airtableStatus}</span>
+                  )}
+                </div>
+              )}
           </div>
       )}
 

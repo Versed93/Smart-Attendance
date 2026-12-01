@@ -38,16 +38,22 @@ loadLocalEnvIfPresent();
 const normalizeEnvString = (raw: string | undefined): string =>
   (raw || '').trim().replace(/^["']|["']$/g, '').trim();
 
-const getFirebaseDbUrl = (): string =>
-  (
-    normalizeEnvString(
-      process.env.FIREBASE_DATABASE_URL ||
-        process.env.FIREBASE_DB_URL ||
-        process.env.VITE_FIREBASE_DATABASE_URL
-    ) || 'https://gen-lang-client-0701481146-default-rtdb.asia-southeast1.firebasedatabase.app'
+const getFirebaseDbUrlOptional = (): string =>
+  normalizeEnvString(
+    process.env.FIREBASE_DATABASE_URL ||
+      process.env.FIREBASE_DB_URL ||
+      process.env.VITE_FIREBASE_DATABASE_URL
   )
     .replace(/\.json$/i, '')
     .replace(/\/+$/, '');
+
+const getFirebaseDbUrl = (): string => {
+  const configured = getFirebaseDbUrlOptional();
+  if (!configured) {
+    throw new DatabaseHttpError('config', 500, 'FIREBASE_DATABASE_URL is not configured.');
+  }
+  return configured;
+};
 
 const getFirebaseDbSecret = (): string =>
   normalizeEnvString(
@@ -64,9 +70,6 @@ let authSecretPromise: Promise<string> | null = null;
 const ENV_ADMIN_DEFAULT_PASSWORD = normalizeEnvString(process.env.ADMIN_DEFAULT_PASSWORD);
 const HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD =
   Boolean(ENV_ADMIN_DEFAULT_PASSWORD) && validateSignupPassword(ENV_ADMIN_DEFAULT_PASSWORD).valid;
-const DEFAULT_ADMIN_PASSWORD = HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD
-  ? ENV_ADMIN_DEFAULT_PASSWORD
-  : 'Admin@1990';
 const DEFAULT_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbwbjXTrbFPRqVA0I-RGc1rV7K7eZ_CkgQujSBVtOtvjDCW1GJYAkxiVlXJzAB_-R_CaLA/exec';
 const CONFIGURED_DEFAULT_SCRIPT_URL =
@@ -76,6 +79,7 @@ const MAX_PIN_FAILED_ATTEMPTS = 5;
 const RESET_PIN_EXPIRY_MS = 15 * 60 * 1000;
 const RESET_RESEND_COOLDOWN_MS = 60 * 1000;
 const MAX_RESET_FAILED_ATTEMPTS = 5;
+const ALLOWED_ATTENDANCE_STATUSES = new Set(['P', 'A', 'M', 'E', 'L']);
 
 type IntegrationType = 'google_sheets' | 'airtable' | 'firebase';
 
@@ -83,16 +87,58 @@ interface StoredAppUser extends Omit<AppUser, 'password'> {
   password?: string;
   passwordHash?: string;
   activationPin?: string;
+  activationPinHash?: string;
   pinFailedAttempts?: number;
   resetPinHash?: string;
   resetExpiresAt?: number;
   resetRequestedAt?: number;
   resetFailedAttempts?: number;
+  sessionsRevokedBefore?: number;
 }
 
 const generateActivationPin = (): string => crypto.randomInt(100000, 1000000).toString();
 const hashResetPin = (userId: string, pin: string): string =>
   crypto.createHash('sha256').update(`${userId}:${pin}`).digest('hex');
+const hashActivationPin = (userId: string, pin: string): string =>
+  crypto.createHash('sha256').update(`act:${userId}:${pin}`).digest('hex');
+
+const isValidRouteId = (val: unknown): val is string =>
+  typeof val === 'string' &&
+  /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}$/.test(val.trim()) &&
+  !val.includes('..');
+
+function assertSafeFirebasePath(dbPath: string): string {
+  const cleanPath = String(dbPath || '').replace(/^\/+|\/+$/g, '');
+  if (!cleanPath || cleanPath.length > 512) {
+    throw new DatabaseHttpError('path', 400, 'Invalid database path.');
+  }
+  const segments = cleanPath.split('/');
+  for (const seg of segments) {
+    if (
+      !seg ||
+      seg === '.' ||
+      seg === '..' ||
+      seg.includes('..') ||
+      /[\s?#[\]]/.test(seg)
+    ) {
+      throw new DatabaseHttpError('path', 400, 'Invalid database path segment.');
+    }
+  }
+  return cleanPath;
+}
+
+function getDistanceFromLatLonInM(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371e3;
+  const phi1 = (lat1 * Math.PI) / 180;
+  const phi2 = (lat2 * Math.PI) / 180;
+  const dPhi = ((lat2 - lat1) * Math.PI) / 180;
+  const dLambda = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dPhi / 2) * Math.sin(dPhi / 2) +
+    Math.cos(phi1) * Math.cos(phi2) * Math.sin(dLambda / 2) * Math.sin(dLambda / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
 
 interface AuthTokenPayload {
   uid: string;
@@ -127,7 +173,7 @@ const sanitizeCoursePath = (str: string): string => str.replace(/[^a-zA-Z0-9]/g,
 const getSessionDateId = (): string => new Date().toISOString().slice(0, 10);
 
 const buildDbUrl = (dbPath: string): string => {
-  const cleanPath = dbPath.replace(/^\/+/, '');
+  const cleanPath = assertSafeFirebasePath(dbPath);
   const params = new URLSearchParams();
   const dbSecret = getFirebaseDbSecret();
   if (dbSecret) {
@@ -400,7 +446,7 @@ async function verifyPinChallengeToken(token: string): Promise<PinChallengePaylo
   }
 }
 
-const QR_TOKEN_VALIDITY_MS = 10 * 1000;
+const QR_TOKEN_VALIDITY_MS = 30 * 1000;
 const CHECKIN_GRANT_VALIDITY_MS = 2 * 60 * 1000;
 
 function computeClientDeviceHash(deviceNonce: unknown, userAgent: unknown): string {
@@ -419,6 +465,7 @@ interface QrTokenPayload {
   week: string;
   sessionKey: string;
   pinRequired: boolean;
+  offline?: boolean;
   geoLat?: number;
   geoLng?: number;
   geoRad?: number;
@@ -435,6 +482,9 @@ interface CheckinGrantPayload {
   sessionKey: string;
   pinRequired: boolean;
   deviceHash?: string;
+  geoLat?: number;
+  geoLng?: number;
+  geoRad?: number;
 }
 
 interface ClassroomPinConfig {
@@ -448,13 +498,46 @@ interface ClassroomPinConfig {
 
 const activePinCache = new Map<string, ClassroomPinConfig>();
 const usedScanNonces = new Map<string, number>();
+const checkinGrantPinFailures = new Map<string, number>();
+const revokedSessionsCache = new Map<string, number>();
 let lastDbMaintenanceAt = 0;
+
+async function revokeSessionRecord(sessionId: string, expMs = Date.now() + SESSION_TTL_MS): Promise<void> {
+  const cleanSid = String(sessionId || '').trim();
+  if (!isValidRouteId(cleanSid)) return;
+  revokedSessionsCache.set(cleanSid, expMs);
+  await fbPut(`revoked_sessions/${cleanSid}`, expMs).catch(() => { /* ignore */ });
+}
+
+async function isSessionRevoked(sessionId: string): Promise<boolean> {
+  const cleanSid = String(sessionId || '').trim();
+  if (!cleanSid || !isValidRouteId(cleanSid)) return true;
+  const cachedExp = revokedSessionsCache.get(cleanSid);
+  if (cachedExp !== undefined) {
+    if (Date.now() <= cachedExp) return true;
+    revokedSessionsCache.delete(cleanSid);
+  }
+  const remoteExp = await fbGet<number>(`revoked_sessions/${cleanSid}`).catch(() => null);
+  if (typeof remoteExp === 'number' && remoteExp > 0) {
+    revokedSessionsCache.set(cleanSid, remoteExp);
+    return true;
+  }
+  return false;
+}
 
 function pruneUsedScanNonces(now: number): void {
   if (usedScanNonces.size >= 200) {
     for (const [nonce, exp] of usedScanNonces.entries()) {
       if (now > exp) {
         usedScanNonces.delete(nonce);
+        checkinGrantPinFailures.delete(nonce);
+      }
+    }
+  }
+  if (revokedSessionsCache.size >= 200) {
+    for (const [sid, exp] of revokedSessionsCache.entries()) {
+      if (now > exp) {
+        revokedSessionsCache.delete(sid);
       }
     }
   }
@@ -464,9 +547,10 @@ function pruneUsedScanNonces(now: number): void {
     const todayPrefix = `${getSessionDateId()}_`;
     void (async () => {
       try {
-        const [noncesObj, pinsObj] = await Promise.all([
+        const [noncesObj, pinsObj, revokedObj] = await Promise.all([
           fbGet<Record<string, number>>('used_qr_nonces'),
           fbGet<Record<string, ClassroomPinConfig>>('classroom_pins'),
+          fbGet<Record<string, number>>('revoked_sessions'),
         ]);
         if (noncesObj && typeof noncesObj === 'object') {
           const expiredPatch: Record<string, null> = {};
@@ -489,6 +573,18 @@ function pruneUsedScanNonces(now: number): void {
           }
           if (Object.keys(oldPinPatch).length > 0) {
             await fbPatch('classroom_pins', oldPinPatch).catch(() => { /* ignore */ });
+          }
+        }
+        if (revokedObj && typeof revokedObj === 'object') {
+          const expiredRevoked: Record<string, null> = {};
+          for (const [k, exp] of Object.entries(revokedObj)) {
+            if (typeof exp === 'number' && now > exp) {
+              expiredRevoked[k] = null;
+              revokedSessionsCache.delete(k);
+            }
+          }
+          if (Object.keys(expiredRevoked).length > 0) {
+            await fbPatch('revoked_sessions', expiredRevoked).catch(() => { /* ignore */ });
           }
         }
       } catch {
@@ -635,7 +731,10 @@ function sanitizeUser(user: StoredAppUser): AppUser {
   delete rest.password;
   delete rest.passwordHash;
   delete rest.activationPin;
+  delete rest.activationPinHash;
   delete rest.activationToken;
+  delete rest.resetPinHash;
+  delete rest.sessionsRevokedBefore;
   return {
     ...rest,
     role: rest.username?.toLowerCase() === 'admin' ? 'admin' : (rest.role || 'lecturer'),
@@ -732,7 +831,7 @@ function resolveCourseAccess(params: {
     courseName: params.courseName,
   });
   if (matches.length === 0) {
-    return { allowed: true, course: null };
+    return { allowed: params.auth.role === 'admin', course: null };
   }
   const accessible = matches.find((c) => canAccessCourse(c, params.auth)) || null;
   if (!accessible) {
@@ -853,42 +952,57 @@ function getDeviceLabel(ua: string): string {
   return `${browser} • ${os}`;
 }
 
-function sanitizePublicAppUrl(rawUrl: unknown, req: Request): string {
-  if (typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl.trim())) {
-    const clean = rawUrl.trim().split('?')[0].split('#')[0];
-    return clean.replace(/^https:\/\/ais-dev-/i, 'https://ais-pre-');
+function sanitizePublicAppUrl(_rawUrl: unknown, req: Request): string {
+  const configuredPublic = normalizeEnvString(process.env.PUBLIC_APP_URL);
+  if (configuredPublic && /^https?:\/\//i.test(configuredPublic)) {
+    return configuredPublic.split('?')[0].split('#')[0].replace(/\/?$/, '/');
   }
-  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-  const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
-  return `${proto}://${host}/`.replace(/^https:\/\/ais-dev-/i, 'https://ais-pre-');
+  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const safeProto = /^https?$/i.test(protoHeader) ? protoHeader.toLowerCase() : 'https';
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const cleanHost = /^[A-Za-z0-9.:-]+$/.test(hostHeader) ? hostHeader : 'localhost:3000';
+  return `${safeProto}://${cleanHost}/`.replace(/^https:\/\/ais-dev-/i, 'https://ais-pre-');
 }
 
-async function ensureAdminUserExists(): Promise<StoredAppUser> {
+async function ensureAdminUserExists(): Promise<StoredAppUser | null> {
   const existing = await fbGet<StoredAppUser>('app_users/admin');
   if (existing && existing.id) {
     if (!existing.passwordHash) {
-      const existingValid =
-        typeof existing.password === 'string' && validateSignupPassword(existing.password).valid;
-      const pwd = existingValid ? existing.password! : DEFAULT_ADMIN_PASSWORD;
-      const hash = hashPassword(pwd);
-      await fbPatch('app_users/admin', {
-        passwordHash: hash,
-        password: null,
-        role: 'admin',
-        status: 'active',
-      });
-      return { ...existing, passwordHash: hash, role: 'admin', status: 'active' };
+      if (typeof existing.password === 'string' && existing.password.length > 0) {
+        const hash = hashPassword(existing.password);
+        await fbPatch('app_users/admin', {
+          passwordHash: hash,
+          password: null,
+          role: 'admin',
+          status: 'active',
+        });
+        return { ...existing, passwordHash: hash, role: 'admin', status: 'active' };
+      }
+      if (HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD) {
+        const hash = hashPassword(ENV_ADMIN_DEFAULT_PASSWORD);
+        await fbPatch('app_users/admin', {
+          passwordHash: hash,
+          password: null,
+          role: 'admin',
+          status: 'active',
+        });
+        return { ...existing, passwordHash: hash, role: 'admin', status: 'active' };
+      }
+      return null;
     }
     if (existing.password) {
       await fbPatch('app_users/admin', { password: null }).catch(() => { /* ignore */ });
     }
     return existing;
   }
+  if (!HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD) {
+    return null;
+  }
   const adminUser: StoredAppUser = {
     id: 'admin',
     username: 'admin',
     email: '',
-    passwordHash: hashPassword(DEFAULT_ADMIN_PASSWORD),
+    passwordHash: hashPassword(ENV_ADMIN_DEFAULT_PASSWORD),
     role: 'admin',
     status: 'active',
     createdAt: 0,
@@ -903,6 +1017,10 @@ async function getAppConfig(): Promise<{
   scriptSecretFromEnv: boolean;
   integrationType: IntegrationType;
   adminEmail: string;
+  airtableToken: string;
+  airtableFromEnv: boolean;
+  airtableBaseId: string;
+  airtableTableName: string;
   knownStudentsV2: PreRegisteredStudent[];
 }> {
   const cfg = (await fbGet<Record<string, unknown>>('app_config')) || {};
@@ -920,6 +1038,15 @@ async function getAppConfig(): Promise<{
       ? cfg.integration_type
       : 'google_sheets';
   const adminEmail = typeof cfg.admin_email === 'string' ? cfg.admin_email.trim() : '';
+  const envAirtableToken = normalizeEnvString(process.env.AIRTABLE_TOKEN);
+  const dbAirtableToken = typeof cfg.airtable_token === 'string' ? cfg.airtable_token.trim() : '';
+  const airtableToken = envAirtableToken || dbAirtableToken;
+  const envAirtableBaseId = normalizeEnvString(process.env.AIRTABLE_BASE_ID);
+  const dbAirtableBaseId = typeof cfg.airtable_base_id === 'string' ? cfg.airtable_base_id.trim() : '';
+  const airtableBaseId = envAirtableBaseId || dbAirtableBaseId;
+  const envAirtableTableName = normalizeEnvString(process.env.AIRTABLE_TABLE_NAME);
+  const dbAirtableTableName = typeof cfg.airtable_table_name === 'string' ? cfg.airtable_table_name.trim() : '';
+  const airtableTableName = envAirtableTableName || dbAirtableTableName || 'Attendance';
   const knownStudentsV2 = Array.isArray(cfg.known_students_v2)
     ? (cfg.known_students_v2 as PreRegisteredStudent[])
     : PRE_REGISTERED_STUDENTS;
@@ -929,6 +1056,10 @@ async function getAppConfig(): Promise<{
     scriptSecretFromEnv: Boolean(envSecret),
     integrationType,
     adminEmail,
+    airtableToken,
+    airtableFromEnv: Boolean(envAirtableToken),
+    airtableBaseId,
+    airtableTableName,
     knownStudentsV2,
   };
 }
@@ -1048,6 +1179,82 @@ async function postToGoogleScript(
       error: err instanceof Error ? err.message : 'Failed to reach Google Apps Script URL.',
     };
   }
+}
+
+async function syncRecordsToAirtable(
+  cfg: { airtableToken: string; airtableBaseId: string; airtableTableName: string },
+  records: Student[],
+  fallbackWeek = 'W1'
+): Promise<{ ok: boolean; error?: string }> {
+  const cleanToken = cfg.airtableToken.trim();
+  const cleanBase = cfg.airtableBaseId.trim();
+  const cleanTable = cfg.airtableTableName.trim() || 'Attendance';
+  if (!cleanToken || !cleanBase) {
+    return { ok: false, error: 'Airtable Personal Access Token and Base ID are not configured.' };
+  }
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(cleanBase)) {
+    return { ok: false, error: 'Invalid Airtable Base ID.' };
+  }
+  try {
+    for (let idx = 0; idx < records.length; idx += 10) {
+      const chunk = records.slice(idx, idx + 10);
+      const airtableRecords = chunk.map((r) => ({
+        fields: formatCloudPayload(r, r.week || fallbackWeek),
+      }));
+      const res = await fetch(
+        `https://api.airtable.com/v0/${encodeURIComponent(cleanBase)}/${encodeURIComponent(cleanTable)}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cleanToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ records: airtableRecords }),
+        }
+      );
+      if (!res.ok) {
+        return { ok: false, error: `Airtable returned HTTP ${res.status}.` };
+      }
+    }
+    return { ok: true };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to reach Airtable API.',
+    };
+  }
+}
+
+function createRateLimiter(options: { windowMs: number; max: number; keyPrefix: string }) {
+  const hits = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const ip = fwd || req.ip || req.socket?.remoteAddress || 'unknown';
+    const key = `${options.keyPrefix}:${ip}`;
+    const cutoff = now - options.windowMs;
+    const recent = (hits.get(key) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= options.max) {
+      hits.set(key, recent);
+      res.status(429).json({
+        success: false,
+        code: 'RATE_LIMITED',
+        message: 'Too many requests. Please wait a few moments and try again.',
+        error: 'Too many requests. Please wait a few moments and try again.',
+      });
+      return;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    if (hits.size > 2000) {
+      for (const [entryKey, timestamps] of hits.entries()) {
+        if (!timestamps.some((ts) => ts > cutoff)) {
+          hits.delete(entryKey);
+        }
+      }
+    }
+    next();
+  };
 }
 
 function escapeHtml(raw: string): string {
@@ -1640,45 +1847,80 @@ async function createActivationNotifications(
   return { adminNotification, userNotification };
 }
 
-async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
-  const authHeader = req.headers.authorization || '';
+async function verifyBearerSession(
+  authHeader: string
+): Promise<{ auth: AuthTokenPayload; errorStatus?: number; errorMessage?: string }> {
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
+    return { auth: undefined as unknown as AuthTokenPayload, errorStatus: 401, errorMessage: 'Authentication required.' };
   }
   const payload = await verifySessionToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
+  if (!payload || !isValidRouteId(payload.uid) || !payload.sid || !isValidRouteId(payload.sid)) {
+    return {
+      auth: undefined as unknown as AuthTokenPayload,
+      errorStatus: 401,
+      errorMessage: 'Session expired or invalid. Please sign in again.',
+    };
   }
   try {
-    const [userRecord, sessionRecord] = await Promise.all([
+    const [userRecord, sessionRecord, revoked] = await Promise.all([
       findStoredUserById(payload.uid),
-      payload.sid ? fbGet<AdminSessionActivity>(`admin_logins/${payload.sid}`) : Promise.resolve(null),
+      fbGet<AdminSessionActivity>(`admin_logins/${payload.sid}`),
+      isSessionRevoked(payload.sid),
     ]);
 
     if (!userRecord || !userRecord.id) {
-      res.status(401).json({ error: 'Your account access was removed by the Administrator.' });
-      return;
+      return {
+        auth: undefined as unknown as AuthTokenPayload,
+        errorStatus: 401,
+        errorMessage: 'Your account access was removed by the Administrator.',
+      };
     }
     const effectiveStatus = userRecord.status || 'active';
     if (userRecord.role !== 'admin' && effectiveStatus !== 'active') {
-      res.status(401).json({ error: 'Your account is deactivated. Contact the Administrator.' });
-      return;
+      return {
+        auth: undefined as unknown as AuthTokenPayload,
+        errorStatus: 401,
+        errorMessage: 'Your account is deactivated. Contact the Administrator.',
+      };
     }
-    if (sessionRecord && sessionRecord.status === 'signed_out') {
-      res.status(401).json({ error: 'Your session was signed out by the Administrator.' });
-      return;
+    if (revoked || (sessionRecord && sessionRecord.status === 'signed_out')) {
+      return {
+        auth: undefined as unknown as AuthTokenPayload,
+        errorStatus: 401,
+        errorMessage: 'Your session was signed out or revoked.',
+      };
     }
-    req.auth = {
-      ...payload,
-      role: userRecord.username.toLowerCase() === 'admin' ? 'admin' : userRecord.role || payload.role,
+    if (typeof userRecord.sessionsRevokedBefore === 'number' && payload.iat < userRecord.sessionsRevokedBefore) {
+      return {
+        auth: undefined as unknown as AuthTokenPayload,
+        errorStatus: 401,
+        errorMessage: 'Your session was invalidated after a security update. Please sign in again.',
+      };
+    }
+    return {
+      auth: {
+        ...payload,
+        role: userRecord.username.toLowerCase() === 'admin' ? 'admin' : userRecord.role || payload.role,
+      },
     };
-    next();
   } catch {
-    res.status(500).json({ error: 'Unable to verify authentication session.' });
+    return {
+      auth: undefined as unknown as AuthTokenPayload,
+      errorStatus: 500,
+      errorMessage: 'Unable to verify authentication session.',
+    };
   }
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  const verified = await verifyBearerSession(String(req.headers.authorization || ''));
+  if (verified.errorStatus || !verified.auth) {
+    res.status(verified.errorStatus || 401).json({ error: verified.errorMessage || 'Authentication required.' });
+    return;
+  }
+  req.auth = verified.auth;
+  next();
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -1775,7 +2017,14 @@ async function resolveRosterForCourse(params: {
 
 export function createApiApp(): express.Express {
   const app = express();
-  app.use((req: Request, _res: Response, next: NextFunction) => {
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+    const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (req.secure || fwdProto === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     const rawReq = req as Request & { _body?: boolean };
     if (req.body !== undefined && rawReq._body === undefined) {
       rawReq._body = true;
@@ -1783,6 +2032,9 @@ export function createApiApp(): express.Express {
     next();
   });
   app.use(express.json({ limit: '5mb' }));
+
+  const authLimiter = createRateLimiter({ windowMs: 5 * 60 * 1000, max: 15, keyPrefix: 'auth' });
+  const qrLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120, keyPrefix: 'qr' });
 
   // Ensure admin record and runtime HMAC secret exist
   void getAuthSecret().catch(() => { /* ignore */ });
@@ -1794,21 +2046,106 @@ export function createApiApp(): express.Express {
   // 1. Public Config (strictly non-secret flags)
   app.get('/api/config/public', async (_req: Request, res: Response) => {
     try {
-      const cfg = await getAppConfig();
+      const [cfg, adminUser] = await Promise.all([
+        getAppConfig(),
+        ensureAdminUserExists(),
+      ]);
       res.json({
         integrationType: cfg.integrationType,
         adminEmailConfigured: Boolean(cfg.adminEmail),
+        needsAdminSetup: !adminUser || (!adminUser.passwordHash && !adminUser.password),
       });
     } catch {
       res.json({
         integrationType: 'google_sheets',
         adminEmailConfigured: false,
+        needsAdminSetup: false,
       });
     }
   });
 
+  // 1b. First-Run Admin Account Setup (Only succeeds when no admin credentials exist yet)
+  app.post('/api/auth/setup-admin', authLimiter, async (req: Request, res: Response) => {
+    try {
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ success: false, message: 'Please enter a valid admin email address.' });
+        return;
+      }
+      const passwordCheck = validateSignupPassword(password);
+      if (!passwordCheck.valid) {
+        res.status(400).json({
+          success: false,
+          message: passwordCheck.errorMessage || 'Password does not meet security requirements.',
+        });
+        return;
+      }
+
+      const existing = await fbGet<StoredAppUser>('app_users/admin');
+      if (existing && (existing.passwordHash || existing.password)) {
+        res.status(409).json({
+          success: false,
+          message: 'Administrator account is already configured. Please sign in normally.',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      const adminUser: StoredAppUser = {
+        id: 'admin',
+        username: 'admin',
+        email: cleanEmail || existing?.email || '',
+        passwordHash: hashPassword(password),
+        role: 'admin',
+        status: 'active',
+        createdAt: existing?.createdAt || now,
+        lastLoginAt: now,
+      };
+      await fbPut('app_users/admin', adminUser);
+      if (cleanEmail) {
+        await fbPut('app_config/admin_email', cleanEmail).catch(() => { /* ignore */ });
+      }
+
+      const sessionId = `admin_${now}`;
+      const device = getDeviceLabel(String(req.headers['user-agent'] || ''));
+      const newSession: AdminSessionActivity = {
+        id: sessionId,
+        adminName: 'admin',
+        email: adminUser.email || '',
+        device,
+        date: new Date(now).toISOString().slice(0, 10),
+        loginTime: now,
+        lastActiveTime: now,
+        status: 'active',
+        currentAction: 'Dashboard',
+      };
+      await fbPut(`admin_logins/${sessionId}`, newSession);
+
+      const token = await signSessionToken({
+        uid: 'admin',
+        username: 'admin',
+        role: 'admin',
+        sid: sessionId,
+        iat: now,
+        exp: now + SESSION_TTL_MS,
+      });
+
+      res.json({
+        success: true,
+        token,
+        user: sanitizeUser(adminUser),
+        session: newSession,
+      });
+    } catch (err: unknown) {
+      const formatted = formatAuthServerError(err, 'Failed to initialize Administrator account.');
+      res.status(formatted.status).json({ success: false, message: formatted.message });
+    }
+  });
+
   // 2. Auth: Login
-  app.post('/api/auth/login', async (req: Request, res: Response) => {
+  app.post('/api/auth/login', authLimiter, async (req: Request, res: Response) => {
     try {
       const usernameOrEmail = String(req.body?.usernameOrEmail || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
@@ -1914,7 +2251,7 @@ export function createApiApp(): express.Express {
   });
 
   // 3. Auth: Sign Up
-  app.post('/api/auth/signup', async (req: Request, res: Response) => {
+  app.post('/api/auth/signup', authLimiter, async (req: Request, res: Response) => {
     try {
       const cleanUser = String(req.body?.username || '').trim();
       const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
@@ -2013,7 +2350,7 @@ export function createApiApp(): express.Express {
   });
 
   // 4. Auth: Complete Signup Activation with Emailed PIN (issued after Admin Approval)
-  app.post('/api/auth/activate', async (req: Request, res: Response) => {
+  app.post('/api/auth/activate', authLimiter, async (req: Request, res: Response) => {
     try {
       const lookup = String(req.body?.usernameOrEmail || '').trim().toLowerCase();
       const rawPin = String(req.body?.pin || '').trim().replace(/\D/g, '');
@@ -2060,12 +2397,18 @@ export function createApiApp(): express.Express {
         });
         return;
       }
-      if (!userRecord.activationPin || !timingSafeStringEqual(rawPin, userRecord.activationPin)) {
+      const hasPinHash = Boolean(userRecord.activationPinHash);
+      const pinMatches = hasPinHash
+        ? timingSafeStringEqual(hashActivationPin(userRecord.id, rawPin), userRecord.activationPinHash!)
+        : Boolean(userRecord.activationPin && timingSafeStringEqual(rawPin, userRecord.activationPin));
+
+      if (!pinMatches) {
         const nextAttempts = (userRecord.pinFailedAttempts || 0) + 1;
         if (nextAttempts >= MAX_PIN_FAILED_ATTEMPTS) {
           await fbPatch(`app_users/${userRecord.dbKey}`, {
             pinFailedAttempts: nextAttempts,
             activationPin: null,
+            activationPinHash: null,
             activationExpiresAt: null,
           }).catch(() => { /* ignore */ });
           res.status(429).json({
@@ -2099,6 +2442,7 @@ export function createApiApp(): express.Express {
         status: 'active',
         activatedAt: now,
         activationPin: null,
+        activationPinHash: null,
         activationExpiresAt: null,
         pinFailedAttempts: null,
         ...(canAutoSignIn ? { lastLoginAt: now } : {}),
@@ -2154,7 +2498,7 @@ export function createApiApp(): express.Express {
   });
 
   // 4b. Auth: Request Self-Service Password Reset PIN
-  app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+  app.post('/api/auth/forgot-password', authLimiter, async (req: Request, res: Response) => {
     try {
       const lookup = String(req.body?.usernameOrEmail || '').trim().toLowerCase();
       if (!lookup) {
@@ -2257,7 +2601,7 @@ export function createApiApp(): express.Express {
   });
 
   // 4c. Auth: Verify Password Reset PIN & Set Strong Password (Revokes Active Sessions)
-  app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
+  app.post('/api/auth/reset-password', authLimiter, async (req: Request, res: Response) => {
     try {
       const lookup = String(req.body?.usernameOrEmail || '').trim().toLowerCase();
       const rawPin = String(req.body?.pin || '').trim().replace(/\D/g, '');
@@ -2378,21 +2722,23 @@ export function createApiApp(): express.Express {
         resetExpiresAt: null,
         resetRequestedAt: null,
         resetFailedAttempts: null,
+        sessionsRevokedBefore: now,
       });
 
       const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
       const activeUserSessions = Object.values(sessionsObj).filter(
-        (s) => s && s.id && s.adminName?.toLowerCase() === matched.username.toLowerCase() && s.status !== 'signed_out'
+        (s) => s && isValidRouteId(s.id) && s.adminName?.toLowerCase() === matched.username.toLowerCase() && s.status !== 'signed_out'
       );
       if (activeUserSessions.length > 0) {
         await Promise.all(
-          activeUserSessions.map((s) =>
+          activeUserSessions.flatMap((s) => [
+            revokeSessionRecord(s.id, now + SESSION_TTL_MS),
             fbPatch(`admin_logins/${s.id}`, {
               status: 'signed_out',
               lastActiveTime: now,
               currentAction: 'Password Reset',
-            }).catch(() => { /* ignore */ })
-          )
+            }).catch(() => { /* ignore */ }),
+          ])
         );
       }
 
@@ -2420,7 +2766,7 @@ export function createApiApp(): express.Express {
       const reason = String(req.body?.reason || 'Requested via app').trim();
       const requestedLookup = String(req.body?.usernameOrEmail || '').trim().toLowerCase();
 
-      const matched = await fbGet<StoredAppUser>(`app_users/${auth.uid}`);
+      const matched = await findStoredUserById(auth.uid);
       if (!matched || !matched.id || matched.role === 'admin' || matched.username.toLowerCase() === 'admin') {
         res.status(403).json({
           success: false,
@@ -2441,7 +2787,7 @@ export function createApiApp(): express.Express {
       }
 
       const now = Date.now();
-      await fbPatch(`app_users/${matched.id}`, {
+      await fbPatch(`app_users/${matched.dbKey}`, {
         deletionRequestedAt: now,
         deletionReason: reason,
       });
@@ -2493,11 +2839,14 @@ export function createApiApp(): express.Express {
   app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const sid = req.auth?.sid;
     if (sid) {
-      await fbPatch(`admin_logins/${sid}`, {
-        status: 'signed_out',
-        lastActiveTime: Date.now(),
-        currentAction: 'Signed Out',
-      }).catch(() => { /* ignore */ });
+      await Promise.all([
+        revokeSessionRecord(sid, req.auth?.exp || Date.now() + SESSION_TTL_MS),
+        fbPatch(`admin_logins/${sid}`, {
+          status: 'signed_out',
+          lastActiveTime: Date.now(),
+          currentAction: 'Signed Out',
+        }).catch(() => { /* ignore */ }),
+      ]);
     }
     res.json({ success: true });
   });
@@ -2522,51 +2871,16 @@ export function createApiApp(): express.Express {
     res.json({ success: true });
   });
 
-  // 7. Scoped Student QR Check-in Endpoints (Requires Bearer Session OR Valid Signed Check-in Grant)
-  app.get('/api/student/roster', async (req: Request, res: Response) => {
+  // 7. Authenticated Student Roster Endpoint (Teacher / Admin / Kiosk Session Only)
+  app.get('/api/student/roster', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const authHeader = String(req.headers.authorization || '');
-      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      let authedUser: AuthTokenPayload | null = null;
-      if (bearerToken) {
-        const verified = await verifySessionToken(bearerToken);
-        if (verified) {
-          const userRecord = await fbGet<StoredAppUser>(`app_users/${verified.uid}`).catch(() => null);
-          if (userRecord && userRecord.id && (userRecord.role === 'admin' || userRecord.status === 'active')) {
-            authedUser = {
-              ...verified,
-              role: userRecord.username.toLowerCase() === 'admin' ? 'admin' : userRecord.role || verified.role,
-            };
-          }
-        }
-      }
+      const auth = req.auth!;
+      const courseName = String(req.query.course || '').trim();
+      const courseId = String(req.query.courseId || '').trim();
 
-      const rawGrant = String(req.headers['x-checkin-token'] || req.query.checkinToken || '').trim();
-      const grant = rawGrant ? await verifyCheckinGrant(rawGrant) : null;
-
-      if (!authedUser && !grant) {
-        res.status(401).json({ success: false, error: 'Authentication or valid QR check-in token required.' });
-        return;
-      }
-
-      let courseName = String(req.query.course || '').trim();
-      let courseId = String(req.query.courseId || '').trim();
-
-      if (grant && !authedUser) {
-        if (
-          (courseName &&
-            grant.courseName &&
-            normalizeCourseNameKey(courseName) !== normalizeCourseNameKey(grant.courseName)) ||
-          (courseId && grant.courseId && courseId !== grant.courseId)
-        ) {
-          res.status(403).json({ success: false, error: 'Check-in token is not valid for this subject.' });
-          return;
-        }
-        courseName = grant.courseName || courseName;
-        courseId = grant.courseId || courseId;
-      } else if (authedUser && authedUser.role !== 'admin') {
+      if (auth.role !== 'admin') {
         const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
-        const access = resolveCourseAccess({ coursesObj, courseId, courseName, auth: authedUser });
+        const access = resolveCourseAccess({ coursesObj, courseId, courseName, auth });
         if (!access.allowed) {
           res.status(403).json({ success: false, error: 'Access denied for this subject roster.' });
           return;
@@ -2580,7 +2894,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // 7.5. Server-Signed Short-Lived QR Issuance (15s) & Student Verification
+  // 7.5. Server-Signed Short-Lived QR Issuance (30s) & Student Verification
   app.post('/api/qr/token', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const auth = req.auth!;
@@ -2589,6 +2903,7 @@ export function createApiApp(): express.Express {
       const week = String(req.body?.week || 'W1').trim().toUpperCase() || 'W1';
       const requirePin = typeof req.body?.requirePin === 'boolean' ? req.body.requirePin : undefined;
       const rotatePin = Boolean(req.body?.rotatePin);
+      const isOfflineMode = Boolean(req.body?.offline);
 
       const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
       const access = resolveCourseAccess({ coursesObj, courseId, courseName, auth });
@@ -2635,6 +2950,7 @@ export function createApiApp(): express.Express {
         week,
         sessionKey,
         pinRequired: pinConfig.enabled,
+        ...(isOfflineMode ? { offline: true } : {}),
         ...(hasValidGeo
           ? {
               geoLat: Number(rawGeoLat.toFixed(6)),
@@ -2658,7 +2974,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/qr/verify', async (req: Request, res: Response) => {
+  app.post('/api/qr/verify', qrLimiter, async (req: Request, res: Response) => {
     try {
       const platformCheck = detectSharedPlatformFromMetadata({
         userAgent: String(req.headers['user-agent'] || ''),
@@ -2707,14 +3023,32 @@ export function createApiApp(): express.Express {
         res.status(410).json({
           success: false,
           code: 'QR_EXPIRED',
-          message: 'QR Code expired (10s live limit). Photos or shared codes cannot be used—scan the newest live QR in class.',
+          message: 'QR Code expired (30s live limit). Photos or shared codes cannot be used—scan the newest live QR in class.',
+        });
+        return;
+      }
+
+      const deviceHash = computeClientDeviceHash(req.body?.deviceNonce, req.headers['user-agent']);
+      if (!deviceHash) {
+        res.status(403).json({
+          success: false,
+          code: 'QR_DEVICE_REQUIRED',
+          message: 'Device verification token missing or invalid. Please use a standard mobile browser and scan again.',
         });
         return;
       }
 
       const latestPinConfig = await readPinConfig(payload.sessionKey);
       const pinRequired = latestPinConfig ? latestPinConfig.enabled : payload.pinRequired;
-      const deviceHash = computeClientDeviceHash(req.body?.deviceNonce, req.headers['user-agent']);
+
+      const signedGeo =
+        typeof payload.geoLat === 'number' && typeof payload.geoLng === 'number'
+          ? {
+              lat: payload.geoLat,
+              lng: payload.geoLng,
+              radius: typeof payload.geoRad === 'number' && payload.geoRad > 0 ? payload.geoRad : 150,
+            }
+          : undefined;
 
       const grantExp = now + CHECKIN_GRANT_VALIDITY_MS;
       const checkinToken = await signCheckinGrant({
@@ -2727,23 +3061,22 @@ export function createApiApp(): express.Express {
         week: payload.week,
         sessionKey: payload.sessionKey,
         pinRequired,
-        ...(deviceHash ? { deviceHash } : {}),
-      });
-
-      const signedGeo =
-        typeof payload.geoLat === 'number' && typeof payload.geoLng === 'number'
+        deviceHash,
+        ...(signedGeo
           ? {
-              lat: payload.geoLat,
-              lng: payload.geoLng,
-              radius: typeof payload.geoRad === 'number' && payload.geoRad > 0 ? payload.geoRad : 150,
+              geoLat: signedGeo.lat,
+              geoLng: signedGeo.lng,
+              geoRad: signedGeo.radius,
             }
-          : undefined;
+          : {}),
+      });
 
       res.json({
         success: true,
         checkinToken,
         expiresAt: grantExp,
         pinRequired,
+        offlineMode: Boolean(payload.offline),
         courseName: payload.courseName,
         courseId: payload.courseId,
         week: payload.week,
@@ -2754,11 +3087,11 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/student/checkin', async (req: Request, res: Response) => {
+  app.post('/api/student/checkin', qrLimiter, async (req: Request, res: Response) => {
     try {
       const name = String(req.body?.name || '').trim();
       const studentId = String(req.body?.studentId || '').trim();
-      const status = String(req.body?.status || 'P').trim().toUpperCase();
+      const rawStatus = String(req.body?.status || 'P').trim().toUpperCase();
       let courseName = String(req.body?.courseName || 'General Session').trim();
       let courseId = String(req.body?.courseId || '').trim();
       let week = String(req.body?.week || 'W1').trim().toUpperCase();
@@ -2772,18 +3105,22 @@ export function createApiApp(): express.Express {
       let kioskAuth: AuthTokenPayload | null = null;
       const authHeader = String(req.headers.authorization || '');
       if (authHeader.startsWith('Bearer ')) {
-        const bearerToken = authHeader.slice(7).trim();
-        const authPayload = bearerToken ? await verifySessionToken(bearerToken) : null;
-        if (authPayload) {
-          const userRecord = await fbGet<StoredAppUser>(`app_users/${authPayload.uid}`).catch(() => null);
-          if (userRecord && userRecord.id && (userRecord.role === 'admin' || userRecord.status === 'active')) {
-            kioskAuth = {
-              ...authPayload,
-              role: userRecord.username.toLowerCase() === 'admin' ? 'admin' : userRecord.role || authPayload.role,
-            };
-          }
+        const verified = await verifyBearerSession(authHeader);
+        if (verified.errorStatus || !verified.auth) {
+          res.status(verified.errorStatus || 401).json({
+            success: false,
+            message: verified.errorMessage || 'Session expired or revoked.',
+          });
+          return;
         }
+        kioskAuth = verified.auth;
       }
+
+      if (kioskAuth && !ALLOWED_ATTENDANCE_STATUSES.has(rawStatus)) {
+        res.status(400).json({ success: false, message: 'Invalid attendance status code.' });
+        return;
+      }
+      const effectiveStatus = kioskAuth ? rawStatus : 'P';
 
       const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
       let verifiedGrant: CheckinGrantPayload | null = null;
@@ -2812,19 +3149,21 @@ export function createApiApp(): express.Express {
           return;
         }
 
-        if (verifiedGrant.deviceHash) {
-          const requestDeviceHash = computeClientDeviceHash(
-            req.body?.deviceNonce,
-            req.headers['user-agent']
-          );
-          if (!requestDeviceHash || !timingSafeStringEqual(requestDeviceHash, verifiedGrant.deviceHash)) {
-            res.status(403).json({
-              success: false,
-              code: 'QR_DEVICE_MISMATCH',
-              message: 'QR check-in blocked: this verification token was shared from another device or platform.',
-            });
-            return;
-          }
+        const requestDeviceHash = computeClientDeviceHash(
+          req.body?.deviceNonce,
+          req.headers['user-agent']
+        );
+        if (
+          !verifiedGrant.deviceHash ||
+          !requestDeviceHash ||
+          !timingSafeStringEqual(requestDeviceHash, verifiedGrant.deviceHash)
+        ) {
+          res.status(403).json({
+            success: false,
+            code: 'QR_DEVICE_MISMATCH',
+            message: 'QR check-in blocked: this verification token was shared from another device or platform.',
+          });
+          return;
         }
 
         const now = Date.now();
@@ -2847,11 +3186,62 @@ export function createApiApp(): express.Express {
         courseId = verifiedGrant.courseId || courseId;
         week = verifiedGrant.week || week;
 
+        if (typeof verifiedGrant.geoLat === 'number' && typeof verifiedGrant.geoLng === 'number') {
+          const studentLat = Number(req.body?.studentLat);
+          const studentLng = Number(req.body?.studentLng);
+          const rawAccuracy = Number(req.body?.studentAccuracy);
+          if (
+            !Number.isFinite(studentLat) ||
+            !Number.isFinite(studentLng) ||
+            Math.abs(studentLat) > 90 ||
+            Math.abs(studentLng) > 180
+          ) {
+            res.status(403).json({
+              success: false,
+              code: 'GPS_REQUIRED',
+              message: 'GPS location verification is required for this classroom session.',
+            });
+            return;
+          }
+          const cappedAccuracy =
+            Number.isFinite(rawAccuracy) && rawAccuracy >= 0 ? Math.min(rawAccuracy, 75) : 0;
+          const allowedRadius =
+            typeof verifiedGrant.geoRad === 'number' && verifiedGrant.geoRad > 0
+              ? verifiedGrant.geoRad
+              : 150;
+          const dist = getDistanceFromLatLonInM(
+            verifiedGrant.geoLat,
+            verifiedGrant.geoLng,
+            studentLat,
+            studentLng
+          );
+          if (dist - cappedAccuracy > allowedRadius) {
+            res.status(403).json({
+              success: false,
+              code: 'GPS_OUT_OF_RANGE',
+              message: `Location Mismatch: ${Math.round(dist)}m away. Move closer to the classroom.`,
+            });
+            return;
+          }
+        }
+
         const pinConfig = await readPinConfig(verifiedGrant.sessionKey);
         const pinMustMatch = pinConfig ? pinConfig.enabled : verifiedGrant.pinRequired;
         if (pinMustMatch) {
           const submittedPin = String(req.body?.pin || '').trim();
           if (!submittedPin || !pinConfig || !timingSafeStringEqual(submittedPin, pinConfig.pin)) {
+            const failCount = (checkinGrantPinFailures.get(verifiedGrant.nonce) || 0) + 1;
+            checkinGrantPinFailures.set(verifiedGrant.nonce, failCount);
+            if (failCount >= 5) {
+              usedScanNonces.set(verifiedGrant.nonce, verifiedGrant.exp);
+              void fbPut(`used_qr_nonces/${verifiedGrant.nonce}`, verifiedGrant.exp).catch(() => { /* ignore */ });
+              res.status(429).json({
+                success: false,
+                code: 'GRANT_EXPIRED',
+                message: 'Too many invalid Classroom PIN attempts. Please scan the live QR code again.',
+              });
+              return;
+            }
             res.status(403).json({
               success: false,
               code: 'INVALID_PIN',
@@ -2908,19 +3298,23 @@ export function createApiApp(): express.Express {
               (s) => s && normalizeStudentId(s.studentId || '') === cleanSubmittedId
             ))
         : null;
-      if (existingData && existingData.status === 'P' && status === 'P' && (existingData.week || 'W1').trim().toUpperCase() === week) {
+      if (existingData && existingData.status === 'P' && effectiveStatus === 'P' && (existingData.week || 'W1').trim().toUpperCase() === week) {
         res.status(409).json({ success: false, message: 'You have already checked in for this session.' });
         return;
       }
 
       const resolvedCourseId = resolvedCourse?.id || courseId || undefined;
       const timestamp = Date.now();
-      const normalizedEmail = req.body?.email ? String(req.body.email).trim() : `${cleanSubmittedId}@student.edu.my`;
+      const defaultEmail = `${cleanSubmittedId}@student.edu.my`;
+      const effectiveEmail =
+        kioskAuth && typeof req.body?.email === 'string' && req.body.email.trim()
+          ? req.body.email.trim()
+          : defaultEmail;
       const studentData: Student = {
         name: cleanSubmittedName,
         studentId: cleanSubmittedId,
-        email: normalizedEmail || `${cleanSubmittedId}@student.edu.my`,
-        status,
+        email: effectiveEmail,
+        status: effectiveStatus,
         timestamp,
         courseName,
         ...(resolvedCourseId ? { courseId: resolvedCourseId } : {}),
@@ -2935,6 +3329,7 @@ export function createApiApp(): express.Express {
       ]);
 
       if (verifiedGrant) {
+        checkinGrantPinFailures.delete(verifiedGrant.nonce);
         usedScanNonces.set(verifiedGrant.nonce, verifiedGrant.exp);
         void fbPut(`used_qr_nonces/${verifiedGrant.nonce}`, verifiedGrant.exp).catch(() => { /* ignore */ });
       }
@@ -2943,6 +3338,12 @@ export function createApiApp(): express.Express {
       if (cfg.integrationType === 'google_sheets' && cfg.scriptUrl) {
         void postToGoogleScript(cfg.scriptUrl, formatCloudPayload(studentData, week)).then((r) => {
           if (r.ok && !r.json?.error && r.json?.success !== false) {
+            return fbDelete(`pending/${pendingKey}`).catch(() => { /* ignore */ });
+          }
+        }).catch(() => { /* ignore */ });
+      } else if (cfg.integrationType === 'airtable' && cfg.airtableToken && cfg.airtableBaseId) {
+        void syncRecordsToAirtable(cfg, [studentData], week).then((r) => {
+          if (r.ok) {
             return fbDelete(`pending/${pendingKey}`).catch(() => { /* ignore */ });
           }
         }).catch(() => { /* ignore */ });
@@ -3054,12 +3455,16 @@ export function createApiApp(): express.Express {
               cfg.scriptUrl !== DEFAULT_SCRIPT_URL &&
               !cfg.scriptUrl.trim().endsWith('/dev')
           ),
-          scriptSecret: auth.role === 'admin' && !cfg.scriptSecretFromEnv ? cfg.scriptSecret : '',
+          scriptSecret: '',
           scriptSecretConfigured: Boolean(cfg.scriptSecret),
           scriptSecretFromEnv: auth.role === 'admin' ? cfg.scriptSecretFromEnv : false,
-          databaseUrl: auth.role === 'admin' ? getFirebaseDbUrl() : '',
+          databaseUrl: auth.role === 'admin' ? getFirebaseDbUrlOptional() : '',
           integrationType: cfg.integrationType,
           adminEmail: auth.role === 'admin' ? cfg.adminEmail : '',
+          airtableConfigured: auth.role === 'admin' ? Boolean(cfg.airtableToken && cfg.airtableBaseId) : false,
+          airtableFromEnv: auth.role === 'admin' ? cfg.airtableFromEnv : false,
+          airtableBaseId: auth.role === 'admin' ? cfg.airtableBaseId : '',
+          airtableTableName: auth.role === 'admin' ? cfg.airtableTableName : 'Attendance',
           emailDelivery: auth.role === 'admin' ? getEmailDeliveryStatus(cfg.scriptUrl) : undefined,
         },
         courses: scopedCourses,
@@ -3268,8 +3673,8 @@ export function createApiApp(): express.Express {
   app.patch('/api/user/notifications/:id/read', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const auth = req.auth!;
     const notifId = String(req.params.id || '').trim();
-    if (!notifId) {
-      res.status(400).json({ success: false, error: 'Notification ID is required.' });
+    if (!isValidRouteId(notifId)) {
+      res.status(400).json({ success: false, error: 'Valid Notification ID is required.' });
       return;
     }
     await fbPatch(`user_notifications/${auth.uid}/${notifId}`, { read: true });
@@ -3281,7 +3686,7 @@ export function createApiApp(): express.Express {
     const notifsObj = (await fbGet<Record<string, UserNotification>>(`user_notifications/${auth.uid}`)) || {};
     await Promise.all(
       Object.values(notifsObj)
-        .filter((n) => n && !n.read)
+        .filter((n) => n && !n.read && isValidRouteId(n.id))
         .map((n) => fbPatch(`user_notifications/${auth.uid}/${n.id}`, { read: true }))
     );
     res.json({ success: true });
@@ -3437,8 +3842,8 @@ export function createApiApp(): express.Express {
     try {
       const auth = req.auth!;
       const courseId = String(req.params.id || '').trim();
-      if (!courseId) {
-        res.status(400).json({ success: false, error: 'Course ID is required.' });
+      if (!isValidRouteId(courseId)) {
+        res.status(400).json({ success: false, error: 'Valid Course ID is required.' });
         return;
       }
 
@@ -3497,6 +3902,10 @@ export function createApiApp(): express.Express {
     try {
       const auth = req.auth!;
       const courseId = String(req.params.id || '').trim();
+      if (!isValidRouteId(courseId)) {
+        res.status(400).json({ success: false, error: 'Valid Course ID is required.' });
+        return;
+      }
       const existing = await fbGet<CourseProfile>(`courses/${courseId}`);
       if (!existing) {
         res.json({ success: true });
@@ -3860,6 +4269,10 @@ export function createApiApp(): express.Express {
       const courseId = String(req.params.id || '').trim();
       const newOwnerId = String(req.body?.ownerId || '').trim();
       const sharedWith = Array.isArray(req.body?.sharedWith) ? req.body.sharedWith.map(String) : undefined;
+      if (!isValidRouteId(courseId) || (newOwnerId && !isValidRouteId(newOwnerId))) {
+        res.status(400).json({ success: false, error: 'Valid Course ID and Owner ID are required.' });
+        return;
+      }
 
       const [existingRaw, usersObj] = await Promise.all([
         fbGet<CourseProfile>(`courses/${courseId}`),
@@ -3874,7 +4287,7 @@ export function createApiApp(): express.Express {
 
       let nextCreatedBy = existing.createdBy || 'admin';
       if (newOwnerId) {
-        const ownerUser = allUsers.find((u) => u && u.id === newOwnerId) || await fbGet<StoredAppUser>(`app_users/${newOwnerId}`);
+        const ownerUser = allUsers.find((u) => u && u.id === newOwnerId) || await findStoredUserById(newOwnerId);
         if (!ownerUser) {
           res.status(404).json({ success: false, error: 'Selected owner account not found.' });
           return;
@@ -4002,8 +4415,8 @@ export function createApiApp(): express.Express {
     try {
       const auth = req.auth!;
       const courseId = String(req.params.id || '').trim();
-      if (!courseId) {
-        res.status(400).json({ success: false, error: 'Course ID is required.' });
+      if (!isValidRouteId(courseId)) {
+        res.status(400).json({ success: false, error: 'Valid Course ID is required.' });
         return;
       }
 
@@ -4142,6 +4555,10 @@ export function createApiApp(): express.Express {
         res.status(400).json({ success: false, message: 'Name and Student ID are required.' });
         return;
       }
+      if (!ALLOWED_ATTENDANCE_STATUSES.has(status)) {
+        res.status(400).json({ success: false, message: 'Invalid attendance status code.' });
+        return;
+      }
 
       const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
       const access = resolveCourseAccess({ coursesObj, courseId, courseName, auth });
@@ -4199,6 +4616,12 @@ export function createApiApp(): express.Express {
             return fbDelete(`pending/${pendingKey}`).catch(() => { /* ignore */ });
           }
         }).catch(() => { /* ignore */ });
+      } else if (cfg.integrationType === 'airtable' && cfg.airtableToken && cfg.airtableBaseId) {
+        void syncRecordsToAirtable(cfg, [studentData], week).then((r) => {
+          if (r.ok) {
+            return fbDelete(`pending/${pendingKey}`).catch(() => { /* ignore */ });
+          }
+        }).catch(() => { /* ignore */ });
       }
 
       res.json({ success: true, message: 'Record submitted successfully.', record: studentData });
@@ -4217,6 +4640,13 @@ export function createApiApp(): express.Express {
       if (records.length === 0) {
         res.json({ success: true });
         return;
+      }
+      for (const rec of records) {
+        const st = String(rec?.status || 'P').trim().toUpperCase();
+        if (!ALLOWED_ATTENDANCE_STATUSES.has(st)) {
+          res.status(400).json({ success: false, error: 'Invalid attendance status code in bulk update.' });
+          return;
+        }
       }
 
       const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
@@ -4250,6 +4680,7 @@ export function createApiApp(): express.Express {
       const resolvedBulkCourseId = access.course?.id || courseId || undefined;
       const enrichedRecords: Student[] = records.map((r) => ({
         ...r,
+        status: String(r.status || 'P').trim().toUpperCase(),
         ...(r.courseId || resolvedBulkCourseId ? { courseId: r.courseId || resolvedBulkCourseId } : {}),
       }));
       const pendingKeys = enrichedRecords
@@ -4277,6 +4708,12 @@ export function createApiApp(): express.Express {
           enrichedRecords.map((r) => formatCloudPayload(r, week))
         ).then((r) => {
           if (r.ok && !r.json?.error && r.json?.success !== false) {
+            return Promise.all(pendingKeys.map((k) => fbDelete(`pending/${k}`).catch(() => { /* ignore */ })));
+          }
+        }).catch(() => { /* ignore */ });
+      } else if (cfg.integrationType === 'airtable' && cfg.airtableToken && cfg.airtableBaseId) {
+        void syncRecordsToAirtable(cfg, enrichedRecords, week).then((r) => {
+          if (r.ok) {
             return Promise.all(pendingKeys.map((k) => fbDelete(`pending/${k}`).catch(() => { /* ignore */ })));
           }
         }).catch(() => { /* ignore */ });
@@ -4326,6 +4763,7 @@ export function createApiApp(): express.Express {
       const resolvedRemoveCourseId = access.course?.id || courseId || undefined;
       const enrichedRemovals: Student[] = removals.map((r) => ({
         ...r,
+        status: 'A',
         ...(r.courseId || resolvedRemoveCourseId ? { courseId: r.courseId || resolvedRemoveCourseId } : {}),
       }));
       const pendingKeys = enrichedRemovals
@@ -4362,6 +4800,12 @@ export function createApiApp(): express.Express {
             return Promise.all(pendingKeys.map((k) => fbDelete(`pending/${k}`).catch(() => { /* ignore */ })));
           }
         }).catch(() => { /* ignore */ });
+      } else if (cfg.integrationType === 'airtable' && cfg.airtableToken && cfg.airtableBaseId && enrichedRemovals.length > 0) {
+        void syncRecordsToAirtable(cfg, enrichedRemovals, 'W1').then((r) => {
+          if (r.ok) {
+            return Promise.all(pendingKeys.map((k) => fbDelete(`pending/${k}`).catch(() => { /* ignore */ })));
+          }
+        }).catch(() => { /* ignore */ });
       }
 
       res.json({ success: true });
@@ -4384,8 +4828,8 @@ export function createApiApp(): express.Express {
       const absenceReason = typeof req.body?.absenceReason === 'string' ? req.body.absenceReason.trim() : '';
       const updateLiveSession = Boolean(req.body?.updateLiveSession);
 
-      if (!studentId || !name || !/^W([1-9]|1[0-4])$/.test(week)) {
-        res.status(400).json({ success: false, error: 'Valid Student ID, Name, and Week (W1–W14) are required.' });
+      if (!studentId || !name || !/^W([1-9]|1[0-4])$/.test(week) || !ALLOWED_ATTENDANCE_STATUSES.has(status)) {
+        res.status(400).json({ success: false, error: 'Valid Student ID, Name, Status, and Week (W1–W14) are required.' });
         return;
       }
 
@@ -4431,6 +4875,12 @@ export function createApiApp(): express.Express {
       if (cfg.integrationType === 'google_sheets' && cfg.scriptUrl) {
         void postToGoogleScript(cfg.scriptUrl, formatCloudPayload(record, week)).then((r) => {
           if (r.ok && !r.json?.error && r.json?.success !== false) {
+            return fbDelete(`pending/${pendingKey}`).catch(() => { /* ignore */ });
+          }
+        }).catch(() => { /* ignore */ });
+      } else if (cfg.integrationType === 'airtable' && cfg.airtableToken && cfg.airtableBaseId) {
+        void syncRecordsToAirtable(cfg, [record], week).then((r) => {
+          if (r.ok) {
             return fbDelete(`pending/${pendingKey}`).catch(() => { /* ignore */ });
           }
         }).catch(() => { /* ignore */ });
@@ -4583,6 +5033,16 @@ export function createApiApp(): express.Express {
         res.json({ success: true, message: `Test signal delivered to Google Sheets (${week}).` });
         return;
       }
+      if (cfg.integrationType === 'airtable') {
+        const airtableRes = await syncRecordsToAirtable(cfg, [testRecord], week);
+        await fbDelete('pending/TEST999').catch(() => { /* ignore */ });
+        if (!airtableRes.ok) {
+          res.status(502).json({ success: false, message: airtableRes.error || 'Airtable test failed.' });
+          return;
+        }
+        res.json({ success: true, message: `Test signal delivered to Airtable (${week}).` });
+        return;
+      }
       res.json({ success: true, message: `Test signal verified (${week}).` });
     } catch {
       res.status(500).json({ success: false, message: 'Cloud test failed.' });
@@ -4671,13 +5131,34 @@ export function createApiApp(): express.Express {
       const records = scopedEntries.map(([, rec]) => rec);
 
       if (cfg.integrationType === 'airtable') {
+        if (records.length === 0) {
+          res.json({
+            success: true,
+            message: 'No pending records to sync to Airtable.',
+            syncedCount: 0,
+            errorCount: 0,
+            total: 0,
+          });
+          return;
+        }
+        const airtableRes = await syncRecordsToAirtable(cfg, records, selectedWeek);
+        if (!airtableRes.ok) {
+          res.status(502).json({
+            success: false,
+            message: airtableRes.error || 'Airtable sync failed.',
+            syncedCount: 0,
+            errorCount: records.length,
+            total: records.length,
+          });
+          return;
+        }
+        await Promise.all(scopedEntries.map(([key]) => fbDelete(`pending/${key}`).catch(() => { /* ignore */ })));
         res.json({
           success: true,
-          message: records.length > 0 ? 'Pending records ready for Airtable sync.' : 'No pending records to sync.',
+          message: `Synced ${records.length} record(s) to Airtable (${selectedWeek}).`,
           syncedCount: records.length,
           errorCount: 0,
           total: records.length,
-          records,
         });
         return;
       }
@@ -4746,6 +5227,29 @@ export function createApiApp(): express.Express {
           await fbDelete('app_config/script_secret');
         }
         updates.scriptSecretConfigured = Boolean(trimmedSecret);
+      }
+      if (typeof req.body?.airtableToken === 'string') {
+        const trimmedAtToken = req.body.airtableToken.trim();
+        if (trimmedAtToken) {
+          await fbPut('app_config/airtable_token', trimmedAtToken);
+        } else {
+          await fbDelete('app_config/airtable_token');
+        }
+        updates.airtableConfigured = Boolean(trimmedAtToken);
+      }
+      if (typeof req.body?.airtableBaseId === 'string') {
+        const trimmedBase = req.body.airtableBaseId.trim();
+        if (trimmedBase) {
+          await fbPut('app_config/airtable_base_id', trimmedBase);
+        } else {
+          await fbDelete('app_config/airtable_base_id');
+        }
+        updates.airtableBaseId = trimmedBase;
+      }
+      if (typeof req.body?.airtableTableName === 'string') {
+        const trimmedTable = req.body.airtableTableName.trim() || 'Attendance';
+        await fbPut('app_config/airtable_table_name', trimmedTable);
+        updates.airtableTableName = trimmedTable;
       }
       if (
         req.body?.integrationType === 'google_sheets' ||
@@ -4888,6 +5392,10 @@ export function createApiApp(): express.Express {
 
   app.post('/api/admin/users/:id/activate', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const userId = String(req.params.id || '').trim();
+    if (!isValidRouteId(userId)) {
+      res.status(400).json({ success: false, error: 'Invalid user ID.' });
+      return;
+    }
     const userRecord = await findStoredUserById(userId);
     if (!userRecord || !userRecord.id) {
       res.status(404).json({ success: false, error: 'User not found.' });
@@ -4909,7 +5417,8 @@ export function createApiApp(): express.Express {
 
     await fbPatch(`app_users/${userRecord.dbKey}`, {
       status: 'approved_pending_pin',
-      activationPin: pin,
+      activationPin: null,
+      activationPinHash: hashActivationPin(userRecord.id, pin),
       pinFailedAttempts: 0,
       approvedAt: userRecord.approvedAt || now,
       activationSentAt: now,
@@ -4920,7 +5429,7 @@ export function createApiApp(): express.Express {
     if (existingAdminNotifs && typeof existingAdminNotifs === 'object') {
       await Promise.all(
         Object.values(existingAdminNotifs)
-          .filter((n) => n && !n.read && n.type === 'user_signup' && n.userId === userRecord.id)
+          .filter((n) => n && !n.read && n.type === 'user_signup' && n.userId === userRecord.id && isValidRouteId(n.id))
           .map((n) => fbPatch(`admin_notifications/${n.id}`, { read: true }).catch(() => { /* ignore */ }))
       );
     }
@@ -4963,10 +5472,18 @@ export function createApiApp(): express.Express {
 
   app.post('/api/admin/users/:id/reset-password', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const userId = String(req.params.id || '').trim();
+    if (!isValidRouteId(userId)) {
+      res.status(400).json({ success: false, error: 'Invalid user ID.' });
+      return;
+    }
     const newPassword = String(req.body?.newPassword || '');
     const activateAccount = Boolean(req.body?.activateAccount);
-    if (newPassword.trim().length < 4) {
-      res.status(400).json({ success: false, error: 'New password must be at least 4 characters.' });
+    const passwordCheck = validateSignupPassword(newPassword);
+    if (!passwordCheck.valid) {
+      res.status(400).json({
+        success: false,
+        error: passwordCheck.errorMessage || 'Password does not meet security requirements.',
+      });
       return;
     }
     const target = await findStoredUserById(userId);
@@ -4985,16 +5502,37 @@ export function createApiApp(): express.Express {
       passwordHash: hashPassword(newPassword),
       password: null,
       pinFailedAttempts: null,
+      resetPinHash: null,
+      resetExpiresAt: null,
+      resetFailedAttempts: null,
+      sessionsRevokedBefore: now,
       ...(shouldActivate
         ? {
             status: 'active',
             activatedAt: target.activatedAt || now,
             approvedAt: target.approvedAt || now,
             activationPin: null,
+            activationPinHash: null,
             activationExpiresAt: null,
           }
         : {}),
     });
+    const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
+    const matchingSessions = Object.values(sessionsObj).filter(
+      (s) => s && isValidRouteId(s.id) && s.adminName?.toLowerCase() === target.username.toLowerCase() && s.status !== 'signed_out'
+    );
+    if (matchingSessions.length > 0) {
+      await Promise.all(
+        matchingSessions.flatMap((s) => [
+          revokeSessionRecord(s.id, now + SESSION_TTL_MS),
+          fbPatch(`admin_logins/${s.id}`, {
+            status: 'signed_out',
+            lastActiveTime: now,
+            currentAction: 'Password Reset by Admin',
+          }).catch(() => { /* ignore */ }),
+        ])
+      );
+    }
     res.json({
       success: true,
       status: shouldActivate ? 'active' : target.status,
@@ -5004,30 +5542,40 @@ export function createApiApp(): express.Express {
 
   app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const userId = String(req.params.id || '').trim();
+    if (!isValidRouteId(userId)) {
+      res.status(400).json({ success: false, error: 'Invalid user ID.' });
+      return;
+    }
     const target = await findStoredUserById(userId);
     if (!target || target.role === 'admin' || target.username.toLowerCase() === 'admin') {
       res.status(400).json({ success: false, error: 'Cannot delete admin user.' });
       return;
     }
+    const now = Date.now();
     await fbDelete(`app_users/${target.dbKey}`);
     const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
     const matching = Object.values(sessionsObj).filter(
-      (s) => s && s.adminName?.toLowerCase() === target.username.toLowerCase() && s.status === 'active'
+      (s) => s && isValidRouteId(s.id) && s.adminName?.toLowerCase() === target.username.toLowerCase() && s.status === 'active'
     );
     await Promise.all(
-      matching.map((s) =>
+      matching.flatMap((s) => [
+        revokeSessionRecord(s.id, now + SESSION_TTL_MS),
         fbPatch(`admin_logins/${s.id}`, {
           status: 'signed_out',
-          lastActiveTime: Date.now(),
+          lastActiveTime: now,
           currentAction: 'Account Removed',
-        })
-      )
+        }).catch(() => { /* ignore */ }),
+      ])
     );
     res.json({ success: true });
   });
 
   app.post('/api/admin/users/:id/resend-activation', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const userId = String(req.params.id || '').trim();
+    if (!isValidRouteId(userId)) {
+      res.status(400).json({ sent: false, error: 'Invalid user ID.' });
+      return;
+    }
     const userRecord = await findStoredUserById(userId);
     if (!userRecord || !userRecord.id) {
       res.status(404).json({ sent: false, error: 'User not found.' });
@@ -5042,7 +5590,8 @@ export function createApiApp(): express.Express {
     const activationExpiresAt = now + ACTIVATION_PIN_EXPIRY_MS;
     await fbPatch(`app_users/${userRecord.dbKey}`, {
       status: 'approved_pending_pin',
-      activationPin: pin,
+      activationPin: null,
+      activationPinHash: hashActivationPin(userRecord.id, pin),
       pinFailedAttempts: 0,
       approvedAt: userRecord.approvedAt || now,
       activationSentAt: now,
@@ -5075,26 +5624,44 @@ export function createApiApp(): express.Express {
 
   app.post('/api/admin/sessions/:id/revoke', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const sessionId = String(req.params.id || '').trim();
-    await fbPatch(`admin_logins/${sessionId}`, {
-      status: 'signed_out',
-      lastActiveTime: Date.now(),
-      currentAction: 'Revoked by Admin',
-    });
+    if (!isValidRouteId(sessionId)) {
+      res.status(400).json({ success: false, error: 'Invalid session ID.' });
+      return;
+    }
+    const now = Date.now();
+    await Promise.all([
+      revokeSessionRecord(sessionId, now + SESSION_TTL_MS),
+      fbPatch(`admin_logins/${sessionId}`, {
+        status: 'signed_out',
+        lastActiveTime: now,
+        currentAction: 'Revoked by Admin',
+      }),
+    ]);
     res.json({ success: true });
   });
 
   app.delete('/api/admin/sessions/inactive', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
     const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
-    const staleThreshold = Date.now() - 2 * 60 * 1000;
+    const now = Date.now();
+    const staleThreshold = now - 2 * 60 * 1000;
     const toRemove = Object.values(sessionsObj).filter(
-      (s) => s && (s.status === 'signed_out' || (s.lastActiveTime || 0) < staleThreshold)
+      (s) => s && isValidRouteId(s.id) && (s.status === 'signed_out' || (s.lastActiveTime || 0) < staleThreshold)
     );
-    await Promise.all(toRemove.map((s) => fbDelete(`admin_logins/${s.id}`)));
+    await Promise.all(
+      toRemove.map(async (s) => {
+        await revokeSessionRecord(s.id, now + SESSION_TTL_MS);
+        await fbDelete(`admin_logins/${s.id}`);
+      })
+    );
     res.json({ success: true });
   });
 
   app.patch('/api/admin/notifications/:id/read', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const notifId = String(req.params.id || '').trim();
+    if (!isValidRouteId(notifId)) {
+      res.status(400).json({ success: false, error: 'Invalid notification ID.' });
+      return;
+    }
     await fbPatch(`admin_notifications/${notifId}`, { read: true });
     res.json({ success: true });
   });
@@ -5103,7 +5670,7 @@ export function createApiApp(): express.Express {
     const notifsObj = (await fbGet<Record<string, AdminNotification>>('admin_notifications')) || {};
     await Promise.all(
       Object.values(notifsObj)
-        .filter((n) => n && !n.read)
+        .filter((n) => n && !n.read && isValidRouteId(n.id))
         .map((n) => fbPatch(`admin_notifications/${n.id}`, { read: true }))
     );
     res.json({ success: true });

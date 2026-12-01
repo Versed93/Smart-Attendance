@@ -54,6 +54,7 @@ import {
   type ScreenDetailsLike,
 } from '../utils/classroomWindow';
 import { classifyAttendanceStyle } from '../utils/attendanceReasonStyle';
+import { validateSignupPassword } from '../utils/passwordPolicy';
 
 interface TeacherViewProps {
   attendanceList: Student[];
@@ -110,6 +111,15 @@ interface TeacherViewProps {
   integrationType?: 'google_sheets' | 'airtable' | 'firebase';
   onIntegrationTypeChange?: (type: 'google_sheets' | 'airtable' | 'firebase') => void;
   firebaseDatabaseUrl?: string;
+  airtableConfigured?: boolean;
+  airtableFromEnv?: boolean;
+  airtableBaseId?: string;
+  airtableTableName?: string;
+  onSaveAirtableConfig?: (params: {
+    airtableToken?: string;
+    airtableBaseId: string;
+    airtableTableName: string;
+  }) => Promise<boolean>;
   teacherHistory?: Student[];
   onUpdateMatrixCell?: (params: {
     studentId: string;
@@ -163,6 +173,7 @@ interface TeacherViewProps {
     week: string;
     requirePin?: boolean;
     rotatePin?: boolean;
+    offline?: boolean;
     geoLat?: number;
     geoLng?: number;
     geoRad?: number;
@@ -219,6 +230,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   integrationType = 'google_sheets',
   onIntegrationTypeChange,
   firebaseDatabaseUrl,
+  airtableConfigured = false,
+  airtableFromEnv = false,
+  airtableBaseId = '',
+  airtableTableName = 'Attendance',
+  onSaveAirtableConfig,
   teacherHistory = [],
   onUpdateMatrixCell,
   onDeleteHistoryItem,
@@ -765,21 +781,24 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       setTimeout(() => setScanResult(null), 2500);
   };
   
+  const matchedCourseId = useMemo(() => {
+    if (!courseName) return '';
+    return courses.find((c) => c.courseName.trim().toUpperCase() === courseName.trim().toUpperCase())?.id || '';
+  }, [courseName, courses]);
+
   const issueSignedQrToken = useCallback(
     async (options?: { nextRequirePin?: boolean; rotatePin?: boolean }) => {
       if (!onIssueQrToken) return null;
       const effectiveRequirePin = options?.nextRequirePin !== undefined ? options.nextRequirePin : pinRequired;
-      const matchedCourse = courseName
-        ? courses.find((c) => c.courseName.trim().toUpperCase() === courseName.trim().toUpperCase())
-        : undefined;
-      const configKey = `${courseName || 'General Session'}|${matchedCourse?.id || ''}|${selectedWeek || 'W1'}`;
+      const configKey = `${courseName || 'General Session'}|${matchedCourseId}|${selectedWeek || 'W1'}|${isOfflineMode ? 'offline' : 'online'}`;
       const activeGeo = isGeoEnabled && teacherLocation ? teacherLocation : null;
       const res = await onIssueQrToken({
         courseName: courseName || 'General Session',
-        courseId: matchedCourse?.id,
+        courseId: matchedCourseId || undefined,
         week: selectedWeek || 'W1',
         requirePin: effectiveRequirePin,
         rotatePin: Boolean(options?.rotatePin),
+        offline: isOfflineMode,
         ...(activeGeo ? { geoLat: activeGeo.lat, geoLng: activeGeo.lng, geoRad: 150 } : {}),
       });
       if (res?.success && res.qrToken && res.iat && res.exp) {
@@ -797,7 +816,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       }
       return null;
     },
-    [onIssueQrToken, courseName, courses, selectedWeek, pinRequired, isGeoEnabled, teacherLocation]
+    [onIssueQrToken, courseName, matchedCourseId, selectedWeek, pinRequired, isOfflineMode, isGeoEnabled, teacherLocation]
   );
 
   useEffect(() => {
@@ -824,7 +843,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     void refreshToken();
     const interval = setInterval(() => {
       void refreshToken();
-    }, 4000);
+    }, 15000);
     return () => {
       cancelled = true;
       clearInterval(interval);
@@ -835,7 +854,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     const matchedCourse = courseName
       ? courses.find((c) => c.courseName.trim().toUpperCase() === courseName.trim().toUpperCase())
       : undefined;
-    const currentConfigKey = `${courseName || 'General Session'}|${matchedCourse?.id || ''}|${selectedWeek || 'W1'}`;
+    const currentConfigKey = `${courseName || 'General Session'}|${matchedCourse?.id || ''}|${selectedWeek || 'W1'}|${isOfflineMode ? 'offline' : 'online'}`;
     const configString = `${courseName}-${selectedWeek}-${isOfflineMode}-${isGeoEnabled}-${teacherLocation?.lat}-${teacherLocation?.lng}-${pinRequired}`;
     if (configString !== lastConfigRef.current) {
       setIsQrLoading(true);
@@ -845,7 +864,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     const activeSigned =
       signedQrState && signedQrState.configKey === currentConfigKey ? signedQrState : null;
 
-    if (!activeSigned && onIssueQrToken && !isOfflineMode) {
+    if (!activeSigned && onIssueQrToken) {
       return;
     }
 
@@ -1137,6 +1156,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
   const handleExportCSV = () => {
     const safeCourseSlug = (courseName || 'session').toLowerCase().replace(/\s+/g, '_');
+    const escapeCsvCell = (value: unknown): string => {
+      const raw = String(value ?? '');
+      const safe = /^[=+\-@\t\r]/.test(raw) || /^[\t\r ]*[=+\-@]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
 
     if (activeTab === 'matrix') {
       if (matrixData.rows.length === 0) {
@@ -1145,12 +1169,21 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       }
       const headers = ['Student ID', 'Name', 'Course Name', ...WEEKS, 'Present', 'Weeks Conducted', 'Attendance %'];
       const rows = [headers.join(',')];
-      const courseEscaped = `"${(courseName || 'General Session').replace(/"/g, '""')}"`;
+      const courseEscaped = escapeCsvCell(courseName || 'General Session');
       matrixData.rows.forEach((row) => {
-        const nameEscaped = `"${row.name.replace(/"/g, '""')}"`;
-        const weekCells = WEEKS.map((w) => row.weeks[w]?.status || '-');
+        const weekCells = WEEKS.map((w) => escapeCsvCell(row.weeks[w]?.status || '-'));
         const pctVal = row.attendancePct !== null ? `${row.attendancePct}%` : '-';
-        rows.push([row.studentId, nameEscaped, courseEscaped, ...weekCells, row.presentCount, row.denominator, pctVal].join(','));
+        rows.push(
+          [
+            escapeCsvCell(row.studentId),
+            escapeCsvCell(row.name),
+            courseEscaped,
+            ...weekCells,
+            escapeCsvCell(row.presentCount),
+            escapeCsvCell(row.denominator),
+            escapeCsvCell(pctVal),
+          ].join(',')
+        );
       });
       const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
       const url = URL.createObjectURL(blob);
@@ -1170,11 +1203,19 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       const rows = [headers.join(',')];
       filteredHistory.forEach((s) => {
         const ts = new Date(s.timestamp);
-        const name = `"${s.name.replace(/"/g, '""')}"`;
-        const reason = `"${(s.absenceReason || '').replace(/"/g, '""')}"`;
-        const course = `"${(s.courseName || courseName || 'General Session').replace(/"/g, '""')}"`;
         const weekVal = s.week || selectedWeek;
-        rows.push([s.studentId, name, course, weekVal, ts.toLocaleDateString(), s.status, reason, ts.toLocaleTimeString()].join(','));
+        rows.push(
+          [
+            escapeCsvCell(s.studentId),
+            escapeCsvCell(s.name),
+            escapeCsvCell(s.courseName || courseName || 'General Session'),
+            escapeCsvCell(weekVal),
+            escapeCsvCell(ts.toLocaleDateString()),
+            escapeCsvCell(s.status),
+            escapeCsvCell(s.absenceReason || ''),
+            escapeCsvCell(ts.toLocaleTimeString()),
+          ].join(',')
+        );
       });
       const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
       const url = URL.createObjectURL(blob);
@@ -1193,13 +1234,21 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     const rows = [headers.join(',')];
     const todayStr = new Date().toLocaleDateString();
     filteredLiveRows.forEach((r) => {
-      const name = `"${r.name.replace(/"/g, '""')}"`;
-      const reason = `"${(r.absenceReason || '').replace(/"/g, '""')}"`;
-      const course = `"${(courseName || 'General Session').replace(/"/g, '""')}"`;
       const statusLabel = r.status === 'UNSCANNED' ? 'NOT SCANNED' : r.status;
       const dateStr = r.timestamp ? new Date(r.timestamp).toLocaleDateString() : todayStr;
       const timeStr = r.timestamp ? new Date(r.timestamp).toLocaleTimeString() : '-';
-      rows.push([r.studentId, name, course, selectedWeek, dateStr, statusLabel, reason, timeStr].join(','));
+      rows.push(
+        [
+          escapeCsvCell(r.studentId),
+          escapeCsvCell(r.name),
+          escapeCsvCell(courseName || 'General Session'),
+          escapeCsvCell(selectedWeek),
+          escapeCsvCell(dateStr),
+          escapeCsvCell(statusLabel),
+          escapeCsvCell(r.absenceReason || ''),
+          escapeCsvCell(timeStr),
+        ].join(',')
+      );
     });
     const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
@@ -1802,6 +1851,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         if (event?.data?.type === 'CLASSROOM_WINDOW_CLOSED') {
           extendedWindowRef.current = null;
           setIsExtendedClassroomOpen(false);
+        } else if (event?.data?.type === 'CLASSROOM_REQUEST_STATE') {
+          publishClassroomSyncState(buildCurrentSyncPayload({ active: true }));
         }
       };
     }
@@ -3061,7 +3112,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 <canvas ref={canvasRef} className="max-w-full max-h-full rounded-2xl" />
                 <div className="absolute top-2 right-2 flex items-center gap-1.5 bg-green-500 text-white px-3 py-1 rounded-full text-[9px] font-bold animate-pulse tabular-nums">
                   <div className="w-1.5 h-1.5 bg-white rounded-full"></div>
-                  LIVE · {signedQrState ? `${Math.max(0, Math.ceil((signedQrState.exp - currentTime.getTime()) / 1000))}s` : '15s'}
+                  LIVE · {signedQrState ? `${Math.max(0, Math.ceil((signedQrState.exp - currentTime.getTime()) / 1000))}s` : '30s'}
                 </div>
             </div>
 
@@ -3074,7 +3125,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   <div className="min-w-0">
                     <p className="text-[11px] font-bold text-gray-900 leading-tight">Anti-Proxy Guard</p>
                     <p className="text-[10px] font-semibold text-gray-500 truncate tabular-nums">
-                      15s signed QR {signedQrState ? `· refreshes automatically` : '· connecting...'}
+                      15s QR rotation · 30s grace {signedQrState ? '· active' : '· connecting...'}
                     </p>
                   </div>
                 </div>
@@ -3745,6 +3796,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                             integrationType={integrationType}
                             onIntegrationTypeChange={onIntegrationTypeChange}
                             firebaseDatabaseUrl={firebaseDatabaseUrl}
+                            airtableConfigured={airtableConfigured}
+                            airtableFromEnv={airtableFromEnv}
+                            airtableBaseId={airtableBaseId}
+                            airtableTableName={airtableTableName}
+                            onSaveAirtableConfig={onSaveAirtableConfig}
                             isAdmin={isAdmin}
                         />
                     </div>
@@ -4384,16 +4440,16 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             <div className="space-y-4 text-left">
               <div>
                 <label htmlFor="admin-reset-pwd" className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1.5 ml-1">
-                  New Password (min 4 chars)
+                  New Password (8+ chars, upper, lower, number, symbol)
                 </label>
                 <input
                   id="admin-reset-pwd"
-                  type="text"
+                  type="password"
                   value={resetPasswordModal.newPassword}
                   onChange={(e) =>
                     setResetPasswordModal(prev => (prev ? { ...prev, newPassword: e.target.value, error: undefined } : prev))
                   }
-                  placeholder="Enter temporary password"
+                  placeholder="Enter strong password"
                   autoFocus
                   className="w-full border-2 border-gray-200 rounded-xl px-4 py-3 text-sm font-bold text-gray-900 outline-none focus:border-brand-primary"
                 />
@@ -4432,9 +4488,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   disabled={resetPasswordModal.isSaving}
                   onClick={async () => {
                     if (!onResetUserPassword) return;
-                    if (resetPasswordModal.newPassword.trim().length < 4) {
+                    const pwdCheck = validateSignupPassword(resetPasswordModal.newPassword);
+                    if (!pwdCheck.valid) {
                       setResetPasswordModal(prev =>
-                        prev ? { ...prev, error: 'Password must be at least 4 characters.' } : prev
+                        prev ? { ...prev, error: pwdCheck.errorMessage || 'Password does not meet complexity requirements.' } : prev
                       );
                       return;
                     }

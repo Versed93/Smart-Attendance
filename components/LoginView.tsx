@@ -5,7 +5,7 @@ import { EyeIcon } from './icons/EyeIcon';
 import { EyeSlashIcon } from './icons/EyeSlashIcon';
 import { validateSignupPassword } from '../utils/passwordPolicy';
 
-type LoginMode = 'signin' | 'signup' | 'activate-pin' | 'forgot-request' | 'forgot-reset';
+type LoginMode = 'signin' | 'signup' | 'activate-pin' | 'forgot-request' | 'forgot-reset' | 'setup-admin';
 
 interface LoginViewProps {
   onLogin: (usernameOrEmail: string, password: string) => Promise<{
@@ -33,6 +33,8 @@ interface LoginViewProps {
     pin: string;
     newPassword: string;
   }) => Promise<{ success: boolean; message: string }>;
+  needsAdminSetup?: boolean;
+  onSetupAdmin?: (params: { email: string; password: string }) => Promise<{ success: boolean; message?: string }>;
   activationNotice?: { type: 'success' | 'error'; message: string } | null;
   onDismissActivationNotice?: () => void;
 }
@@ -43,10 +45,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onActivateWithPin,
   onRequestPasswordReset,
   onConfirmPasswordReset,
+  needsAdminSetup = false,
+  onSetupAdmin,
   activationNotice,
   onDismissActivationNotice,
 }) => {
-  const [mode, setMode] = useState<LoginMode>('signin');
+  const [mode, setMode] = useState<LoginMode>(() => (needsAdminSetup ? 'setup-admin' : 'signin'));
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [activationPin, setActivationPin] = useState('');
@@ -66,7 +70,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const isActivatePin = mode === 'activate-pin';
   const isForgotRequest = mode === 'forgot-request';
   const isForgotReset = mode === 'forgot-reset';
+  const isSetupAdmin = mode === 'setup-admin';
   const isForgotMode = isForgotRequest || isForgotReset;
+
+  useEffect(() => {
+    if (needsAdminSetup && mode === 'signin') {
+      setMode('setup-admin');
+      setUsername('admin');
+      setError('');
+    } else if (!needsAdminSetup && mode === 'setup-admin') {
+      setMode('signin');
+    }
+  }, [needsAdminSetup, mode]);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -203,6 +218,32 @@ export const LoginView: React.FC<LoginViewProps> = ({
           setIsSubmitting(false);
         }
       }
+    } else if (isSetupAdmin) {
+      const cleanEmail = email.trim();
+      if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        setError('Please enter a valid administrator email address (or leave it blank).');
+        return;
+      }
+      const passwordCheck = validateSignupPassword(password);
+      if (!passwordCheck.valid) {
+        setError(passwordCheck.errorMessage || 'Admin password does not meet security requirements.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Confirm Password does not match.');
+        return;
+      }
+      if (onSetupAdmin) {
+        setIsSubmitting(true);
+        try {
+          const result = await onSetupAdmin({ email: cleanEmail, password });
+          if (!result.success) {
+            setError(result.message || 'Could not initialize administrator account.');
+          }
+        } finally {
+          setIsSubmitting(false);
+        }
+      }
     } else if (isForgotReset) {
       const cleanLookup = username.trim();
       const cleanPin = resetPin.replace(/\D/g, '').slice(0, 6);
@@ -306,7 +347,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     );
   };
 
-  const passwordMismatch = isForgotReset && confirmPassword.length > 0 && password !== confirmPassword;
+  const passwordMismatch = (isForgotReset || isSetupAdmin) && confirmPassword.length > 0 && password !== confirmPassword;
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-gray-100 p-3 sm:p-4">
@@ -319,16 +360,22 @@ export const LoginView: React.FC<LoginViewProps> = ({
             {isSignUp ? <UserPlusIcon className="w-9 h-9" /> : <BrandLogoIcon className="w-9 h-9" />}
           </div>
           <h1 className="text-2xl font-black text-gray-900 tracking-tight leading-none">
-            {isSignUp
-              ? 'Create Account'
-              : isActivatePin
-                ? 'Activate Account'
-                : isForgotMode
-                  ? 'Reset Password'
-                  : 'Smart Attendance'}
+            {isSetupAdmin
+              ? 'First-Run Admin Setup'
+              : isSignUp
+                ? 'Create Account'
+                : isActivatePin
+                  ? 'Activate Account'
+                  : isForgotMode
+                    ? 'Reset Password'
+                    : 'Smart Attendance'}
           </h1>
           <p className="text-[11px] text-gray-500 font-bold uppercase tracking-[0.2em] mt-2">
-            {isForgotMode ? 'Account Password Recovery' : 'Smart QR Attendance System'}
+            {isSetupAdmin
+              ? 'Initialize Administrator Credentials'
+              : isForgotMode
+                ? 'Account Password Recovery'
+                : 'Smart QR Attendance System'}
           </p>
         </div>
 
@@ -345,7 +392,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </div>
         )}
 
-        {!isForgotMode && !isActivatePin && (
+        {!isForgotMode && !isActivatePin && !isSetupAdmin && (
           <div className="flex bg-gray-100 p-1.5 rounded-2xl mb-6">
             <button
               type="button"
@@ -364,6 +411,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </div>
         )}
 
+        {isSetupAdmin && (
+          <p className="mb-4 text-xs text-amber-900 leading-relaxed bg-amber-50 border border-amber-200 rounded-xl p-3 font-medium">
+            No administrator password has been configured yet. Create a strong password for the built-in <strong>admin</strong> account to lock down this workspace.
+          </p>
+        )}
+
         {isForgotRequest && (
           <p className="mb-4 text-xs text-gray-600 leading-relaxed bg-gray-50 border border-gray-200 rounded-xl p-3">
             Enter your User Name or Email address to receive a 6-digit reset PIN (valid for 15 minutes). Admin resets use the Admin Notification Email from Settings when no personal email is set.
@@ -371,40 +424,42 @@ export const LoginView: React.FC<LoginViewProps> = ({
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label htmlFor="login-username" className="block text-xs font-bold text-gray-600 uppercase tracking-wide mb-1.5 ml-1">
-              {isSignUp ? 'User Name' : 'User Name or Email'}
-            </label>
-            <div className="relative">
-              <input
-                id="login-username"
-                type={showUsername ? 'text' : 'password'}
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                readOnly={isActivatePin}
-                autoComplete="username"
-                autoCapitalize="none"
-                autoCorrect="off"
-                className={`block w-full border-2 border-gray-200 rounded-xl px-4 py-3 pr-12 outline-none focus:border-brand-primary transition-colors text-gray-900 font-bold placeholder-gray-300 text-sm ${isActivatePin ? 'bg-gray-50 text-gray-600 cursor-default' : ''}`}
-                placeholder={isSignUp ? 'Your Name' : 'Username or Email'}
-                autoFocus={!isActivatePin && !isForgotReset}
-                required
-              />
-              <button
-                type="button"
-                onClick={() => setShowUsername(!showUsername)}
-                className="absolute right-3.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none p-1"
-                title={showUsername ? 'Hide User Name' : 'Show User Name'}
-              >
-                {showUsername ? <EyeSlashIcon className="w-5 h-5" /> : <EyeIcon className="w-5 h-5" />}
-              </button>
+          {!isSetupAdmin && (
+            <div>
+              <label htmlFor="login-username" className="block text-xs font-bold text-gray-600 uppercase tracking-wide mb-1.5 ml-1">
+                {isSignUp ? 'User Name' : 'User Name or Email'}
+              </label>
+              <div className="relative">
+                <input
+                  id="login-username"
+                  type={showUsername ? 'text' : 'password'}
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  readOnly={isActivatePin}
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  className={`block w-full border-2 border-gray-200 rounded-xl px-4 py-3 pr-12 outline-none focus:border-brand-primary transition-colors text-gray-900 font-bold placeholder-gray-300 text-sm ${isActivatePin ? 'bg-gray-50 text-gray-600 cursor-default' : ''}`}
+                  placeholder={isSignUp ? 'Your Name' : 'Username or Email'}
+                  autoFocus={!isActivatePin && !isForgotReset}
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowUsername(!showUsername)}
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none p-1"
+                  title={showUsername ? 'Hide User Name' : 'Show User Name'}
+                >
+                  {showUsername ? <EyeSlashIcon className="w-5 h-5" /> : <EyeIcon className="w-5 h-5" />}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
-          {isSignUp && (
+          {(isSignUp || isSetupAdmin) && (
             <div>
               <label htmlFor="login-email" className="block text-xs font-bold text-gray-600 uppercase tracking-wide mb-1.5 ml-1">
-                Email Address
+                {isSetupAdmin ? 'Admin Recovery Email (Optional)' : 'Email Address'}
               </label>
               <input
                 id="login-email"
@@ -412,8 +467,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="block w-full border-2 border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-brand-primary transition-colors text-gray-900 font-bold placeholder-gray-300 text-sm"
-                placeholder="lecturer@university.edu"
-                required
+                placeholder={isSetupAdmin ? 'admin@university.edu (optional)' : 'lecturer@university.edu'}
+                required={isSignUp}
               />
             </div>
           )}
@@ -528,7 +583,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div>
               <div className="flex items-center justify-between mb-1.5 px-1">
                 <label htmlFor="login-password" className="block text-xs font-bold text-gray-600 uppercase tracking-wide">
-                  Password
+                  {isSetupAdmin ? 'Admin Password' : 'Password'}
                 </label>
                 {mode === 'signin' && (
                   <button
@@ -546,10 +601,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  autoComplete={isSignUp ? 'new-password' : 'current-password'}
-                  minLength={isSignUp ? 8 : undefined}
+                  autoComplete={isSignUp || isSetupAdmin ? 'new-password' : 'current-password'}
+                  minLength={isSignUp || isSetupAdmin ? 8 : undefined}
                   className="block w-full border-2 border-gray-200 rounded-xl px-4 py-3 pr-12 outline-none focus:border-brand-primary transition-colors text-gray-900 font-bold placeholder-gray-300 text-sm"
-                  placeholder={isSignUp ? 'Min 8 chars, upper, lower, number & symbol' : 'Password'}
+                  placeholder={isSignUp || isSetupAdmin ? 'Min 8 chars, upper, lower, number & symbol' : 'Password'}
                   required
                 />
                 <button
@@ -561,7 +616,43 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   {showPassword ? <EyeSlashIcon className="w-5 h-5" /> : <EyeIcon className="w-5 h-5" />}
                 </button>
               </div>
-              {isSignUp && renderPasswordPolicyChecklist(password)}
+              {(isSignUp || isSetupAdmin) && renderPasswordPolicyChecklist(password)}
+            </div>
+          )}
+
+          {isSetupAdmin && (
+            <div>
+              <label htmlFor="setup-confirm-password" className="block text-xs font-bold text-gray-600 uppercase tracking-wide mb-1.5 ml-1">
+                Confirm Admin Password
+              </label>
+              <div className="relative">
+                <input
+                  id="setup-confirm-password"
+                  type={showConfirmPassword ? 'text' : 'password'}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  autoComplete="new-password"
+                  minLength={8}
+                  className={`block w-full border-2 rounded-xl px-4 py-3 pr-12 outline-none transition-colors text-gray-900 font-bold placeholder-gray-300 text-sm ${
+                    passwordMismatch ? 'border-red-300 focus:border-red-500' : 'border-gray-200 focus:border-brand-primary'
+                  }`}
+                  placeholder="Re-enter admin password"
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none p-1"
+                  title={showConfirmPassword ? 'Hide Confirm Password' : 'Show Confirm Password'}
+                >
+                  {showConfirmPassword ? <EyeSlashIcon className="w-5 h-5" /> : <EyeIcon className="w-5 h-5" />}
+                </button>
+              </div>
+              {passwordMismatch && (
+                <p className="mt-1.5 ml-1 text-[11px] font-semibold text-red-600">
+                  Passwords do not match.
+                </p>
+              )}
             </div>
           )}
 
@@ -583,24 +674,28 @@ export const LoginView: React.FC<LoginViewProps> = ({
             className="w-full text-white font-bold py-3.5 rounded-xl shadow-lg active:scale-[0.98] transition-all focus:ring-4 focus:outline-none text-sm uppercase tracking-wider disabled:opacity-60 bg-brand-primary shadow-brand-primary/20 hover:bg-brand-secondary focus:ring-brand-primary/50"
           >
             {isSubmitting
-              ? isSignUp
-                ? 'Creating Account...'
-                : isActivatePin
-                  ? 'Activating Account...'
-                  : isForgotRequest
-                    ? 'Sending Reset PIN...'
-                    : isForgotReset
-                      ? 'Updating Password...'
-                      : 'Signing In...'
-              : isSignUp
-                ? 'SIGN UP'
-                : isActivatePin
-                  ? 'Complete Activation'
-                  : isForgotRequest
-                    ? 'Send 6-Digit Reset PIN'
-                    : isForgotReset
-                      ? 'Update Password'
-                      : 'Login to Dashboard'}
+              ? isSetupAdmin
+                ? 'Initializing Admin...'
+                : isSignUp
+                  ? 'Creating Account...'
+                  : isActivatePin
+                    ? 'Activating Account...'
+                    : isForgotRequest
+                      ? 'Sending Reset PIN...'
+                      : isForgotReset
+                        ? 'Updating Password...'
+                        : 'Signing In...'
+              : isSetupAdmin
+                ? 'Initialize Admin Account'
+                : isSignUp
+                  ? 'SIGN UP'
+                  : isActivatePin
+                    ? 'Complete Activation'
+                    : isForgotRequest
+                      ? 'Send 6-Digit Reset PIN'
+                      : isForgotReset
+                        ? 'Update Password'
+                        : 'Login to Dashboard'}
           </button>
 
           {isForgotReset && (

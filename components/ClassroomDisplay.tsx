@@ -423,64 +423,34 @@ export const StandaloneClassroomView: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const refreshFallbackTokenIfNeeded = async () => {
-      const tokenAge = Date.now() - (syncState.qrTokenIat || 0);
-      const fallbackAge = Date.now() - (fallbackToken.qrTokenIat || 0);
-      if (syncState.qrToken && tokenAge < 4000) return;
-      if (fallbackToken.qrToken && fallbackAge < 3000) return;
+    const refreshFallbackTokenIfNeeded = () => {
       if (new URLSearchParams(window.location.search).get('demo') === '1') {
+        const tokenAge = Date.now() - (syncState.qrTokenIat || 0);
+        const fallbackAge = Date.now() - (fallbackToken.qrTokenIat || 0);
+        if (syncState.qrToken && tokenAge < 15000) return;
+        if (fallbackToken.qrToken && fallbackAge < 15000) return;
         const now = Date.now();
         setFallbackToken({
           qrToken: `demo_qr_${now}`,
           qrTokenIat: now,
-          qrTokenExpiresAt: now + 10000,
+          qrTokenExpiresAt: now + 30000,
           pinRequired: Boolean(syncState.pinRequired),
           classroomPin: syncState.classroomPin || '4829',
         });
-        return;
-      }
-      const authToken = localStorage.getItem('attendance-auth-token-v1') || '';
-      if (!authToken) return;
-      try {
-        const hasGeo = Boolean(syncState.isGeoEnabled && syncState.teacherLocation);
-        const res = await fetch('/api/qr/token', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({
-            courseName: syncState.courseName || 'General Session',
-            courseId: syncState.courseId || '',
-            week: syncState.selectedWeek || 'W1',
-            requirePin: syncState.pinRequired,
-            ...(hasGeo && syncState.teacherLocation
-              ? {
-                  geoLat: syncState.teacherLocation.lat,
-                  geoLng: syncState.teacherLocation.lng,
-                  geoRad: 150,
-                }
-              : {}),
-          }),
-        });
-        const data = await res.json();
-        if (res.ok && data?.success && data.qrToken) {
-          setFallbackToken({
-            qrToken: data.qrToken,
-            qrTokenIat: data.iat,
-            qrTokenExpiresAt: data.exp,
-            pinRequired: Boolean(data.pinRequired),
-            classroomPin: data.pin || '',
-          });
+      } else if (typeof BroadcastChannel !== 'undefined' && (!syncState.qrToken || Date.now() - (syncState.qrTokenIat || 0) >= 16000)) {
+        try {
+          const ch = new BroadcastChannel(getClassroomChannelName());
+          ch.postMessage({ type: 'CLASSROOM_REQUEST_STATE' });
+          ch.close();
+        } catch {
+          // Ignore channel errors
         }
-      } catch {
-        // Ignore transient network errors
       }
     };
 
     const updateTick = () => {
       setCurrentTime(new Date());
-      void refreshFallbackTokenIfNeeded();
+      refreshFallbackTokenIfNeeded();
       const activeTok =
         syncState.qrToken && (!fallbackToken.qrTokenIat || (syncState.qrTokenIat || 0) >= fallbackToken.qrTokenIat)
           ? syncState.qrToken
@@ -524,6 +494,11 @@ export const StandaloneClassroomView: React.FC = () => {
           setSyncState(event.data.payload);
         }
       };
+      try {
+        channel.postMessage({ type: 'CLASSROOM_REQUEST_STATE' });
+      } catch {
+        // Ignore
+      }
     }
 
     const storageKey = getClassroomStorageKey();

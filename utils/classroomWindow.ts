@@ -226,7 +226,12 @@ export async function requestAdaptiveFullscreen(preferredScreen?: ExtendedScreen
 
 export function publishClassroomSyncState(payload: ClassroomSyncPayload): void {
   try {
-    localStorage.setItem(getClassroomStorageKey(), JSON.stringify(payload));
+    const sanitizedForStorage: ClassroomSyncPayload = {
+      ...payload,
+      qrToken: undefined,
+      classroomPin: undefined,
+    };
+    localStorage.setItem(getClassroomStorageKey(), JSON.stringify(sanitizedForStorage));
   } catch {
     // Ignore storage quota errors
   }

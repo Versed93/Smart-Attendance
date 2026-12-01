@@ -40,7 +40,8 @@ interface StudentViewProps {
     courseName?: string,
     courseId?: string,
     checkinToken?: string,
-    pin?: string
+    pin?: string,
+    studentGeo?: { lat: number; lng: number; accuracy: number }
   ) => Promise<{ success: boolean; message: string; code?: string }>;
   token: string;
   qrSig?: string;
@@ -117,7 +118,9 @@ export const StudentView: React.FC<StudentViewProps> = ({
   const [courseId, setCourseId] = useState(initialCourseId);
   const [scannedWeek, setScannedWeek] = useState(initialWeek);
   const [geoConstraints, setGeoConstraints] = useState(initialGeoConstraints);
-  const [isOfflineScan, setIsOfflineScan] = useState(initialIsOfflineScan);
+  const [isOfflineScan, setIsOfflineScan] = useState(
+    Boolean((isDemoMode || bypassRestrictions) && initialIsOfflineScan)
+  );
   const [history, setHistory] = useState<ScanHistory[]>(() => {
     if (isDemoMode) return [];
     try {
@@ -150,6 +153,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
   const courseNameRef = useRef<string | undefined>(courseName);
   const courseIdRef = useRef<string | undefined>(courseId);
   const scannedWeekRef = useRef<string | undefined>(scannedWeek);
+  const geoConstraintsRef = useRef<{ lat: number; lng: number; radius: number } | undefined>(geoConstraints);
+  const verifiedGpsRef = useRef<{ lat: number; lng: number; accuracy: number } | null>(null);
   const [activeSuggestionField, setActiveSuggestionField] = useState<'id' | 'name' | null>(null);
 
   const activateQrSecurityLock = useCallback(
@@ -210,9 +215,17 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
     const handleGpsSuccess = (pos: GeolocationPosition) => {
       const dist = getDistanceFromLatLonInM(constraints.lat, constraints.lng, pos.coords.latitude, pos.coords.longitude);
-      if (dist - pos.coords.accuracy <= constraints.radius) {
+      const rawAccuracy = typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy) ? Math.max(0, pos.coords.accuracy) : 0;
+      const cappedAccuracy = Math.min(rawAccuracy, 75);
+      if (dist - cappedAccuracy <= constraints.radius) {
+        verifiedGpsRef.current = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: rawAccuracy,
+        };
         setStatus('form');
       } else {
+        verifiedGpsRef.current = null;
         setStatus('error');
         setMessage(`Location Mismatch: ${Math.round(dist)}m away. Move closer to the classroom.`);
       }
@@ -418,9 +431,9 @@ export const StudentView: React.FC<StudentViewProps> = ({
           return;
         }
 
-        let effectiveGeo = geoConstraints;
+        let effectiveGeo = geoConstraintsRef.current;
 
-        if (!bypassRestrictions && !isOfflineScan && !isDemoMode) {
+        if (!bypassRestrictions && !isDemoMode) {
           try {
             const deviceNonce = getOrCreateStudentDeviceNonce();
             const res = await fetch('/api/qr/verify', {
@@ -448,12 +461,13 @@ export const StudentView: React.FC<StudentViewProps> = ({
               setStatus('error');
               setMessage(
                 data?.message ||
-                  'QR Code expired (10s limit). Photos or shared codes cannot be used—scan the newest live code in class.'
+                  'QR Code expired (30s limit). Photos or shared codes cannot be used—scan the newest live code in class.'
               );
               return;
             }
             setCheckinToken(data.checkinToken);
             setPinRequired(Boolean(data.pinRequired));
+            setIsOfflineScan(Boolean(data.offlineMode));
             if (data.courseName) {
               courseNameRef.current = data.courseName;
               setCourseName(data.courseName);
@@ -479,14 +493,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
                     ? data.geoConstraints.radius
                     : 150,
               };
-              if (
-                !geoConstraints ||
-                geoConstraints.lat !== effectiveGeo.lat ||
-                geoConstraints.lng !== effectiveGeo.lng ||
-                geoConstraints.radius !== effectiveGeo.radius
-              ) {
-                setGeoConstraints(effectiveGeo);
-              }
+              geoConstraintsRef.current = effectiveGeo;
+              setGeoConstraints(effectiveGeo);
             }
             onSessionScanned?.({
               courseName: data.courseName || courseNameRef.current || undefined,
@@ -511,7 +519,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
     void checkStatus();
     return () => { cancelled = true; };
-  }, [activateQrSecurityLock, bypassRestrictions, geoConstraints, isDemoMode, isOfflineScan, onSessionScanned, qrSig, requestGpsVerification, token]);
+  }, [activateQrSecurityLock, bypassRestrictions, isDemoMode, onSessionScanned, qrSig, requestGpsVerification, token]);
 
   useEffect(() => {
     if (status === 'show-student-qr' && canvasRef.current && studentQrData) {
@@ -563,20 +571,22 @@ export const StudentView: React.FC<StudentViewProps> = ({
     const cleanId = normalizeId(studentId);
     if (!cleanName || !cleanId) { setFormError('All fields required.'); return; }
 
-    const registeredMatches = knownStudents.filter(
-      (s) => normalizeName(s.name) === cleanName
-    );
-    if (registeredMatches.length === 0) {
-      setFormError('Your name is not registered in the system. Please consult with your Lecturer.');
-      return;
-    }
+    if (knownStudents.length > 0) {
+      const registeredMatches = knownStudents.filter(
+        (s) => normalizeName(s.name) === cleanName
+      );
+      if (registeredMatches.length === 0) {
+        setFormError('Your name is not registered in the system. Please consult with your Lecturer.');
+        return;
+      }
 
-    const exactIdMatch = registeredMatches.some(
-      (s) => normalizeId(s.id) === cleanId
-    );
-    if (!exactIdMatch) {
-      setFormError('Warning: Student ID does not match the registered student name. Please verify your details.');
-      return;
+      const exactIdMatch = registeredMatches.some(
+        (s) => normalizeId(s.id) === cleanId
+      );
+      if (!exactIdMatch) {
+        setFormError('Warning: Student ID does not match the registered student name. Please verify your details.');
+        return;
+      }
     }
     
     const addHistory = (entry: Omit<ScanHistory, 'id'>) => {
@@ -596,6 +606,12 @@ export const StudentView: React.FC<StudentViewProps> = ({
         return;
     }
 
+    if (geoConstraints && !bypassRestrictions && !isDemoMode && !verifiedGpsRef.current) {
+      setFormError('GPS proximity verification is required.');
+      requestGpsVerification(geoConstraints);
+      return;
+    }
+
     if (pinRequired && !bypassRestrictions && !isOfflineScan) {
       const cleanPin = classroomPinInput.replace(/\D/g, '').slice(0, 4);
       if (cleanPin.length !== 4) {
@@ -613,12 +629,14 @@ export const StudentView: React.FC<StudentViewProps> = ({
       courseName,
       courseId,
       checkinToken || undefined,
-      pinRequired && !bypassRestrictions ? classroomPinInput.trim() : undefined
+      pinRequired && !bypassRestrictions ? classroomPinInput.trim() : undefined,
+      verifiedGpsRef.current || undefined
     );
     if (result.success) {
       setStatus('success');
       setClassroomPinInput('');
       setCheckinToken('');
+      verifiedGpsRef.current = null;
       addHistory({ courseName: courseName || 'General Session', timestamp: Date.now(), type: 'online' });
       const lockKey = `attendance-device-lock-v1-${getSessionDateId()}-${courseName || 'general'}`;
       if (!bypassRestrictions && !isDemoMode) localStorage.setItem(lockKey, 'true');
@@ -659,7 +677,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
   const showUnregisteredNameWarning = useMemo(() => {
     const cleanName = normalizeName(name);
-    if (cleanName.length < 3 || isNameRegistered) return false;
+    if (knownStudents.length === 0 || cleanName.length < 3 || isNameRegistered) return false;
     if (activeSuggestionField === 'name') {
       return !knownStudents.some((s) => normalizeName(s.name).includes(cleanName));
     }
@@ -801,12 +819,13 @@ export const StudentView: React.FC<StudentViewProps> = ({
           const lng = url.searchParams.get('lng');
           const rad = url.searchParams.get('rad');
           const offline = url.searchParams.get('offline') === 'true';
-          if (t && (sig || offline)) {
+          if (t && sig) {
               setName('');
               setStudentId('');
               setFormError('');
               setClassroomPinInput('');
               setCheckinToken('');
+              verifiedGpsRef.current = null;
               autoFillRef.current = {};
               setActiveSuggestionField(null);
               courseNameRef.current = c || undefined;
@@ -823,14 +842,17 @@ export const StudentView: React.FC<StudentViewProps> = ({
                 courseId: cid || undefined,
                 week: w || undefined,
               });
-              setIsOfflineScan(offline);
+              setIsOfflineScan(isDemoMode || bypassRestrictions ? offline : false);
               if (lat && lng && !isNaN(parseFloat(lat)) && !isNaN(parseFloat(lng))) {
-                setGeoConstraints({
+                const parsedGeo = {
                   lat: parseFloat(lat),
                   lng: parseFloat(lng),
                   radius: rad && !isNaN(parseFloat(rad)) ? parseFloat(rad) : 150,
-                });
+                };
+                geoConstraintsRef.current = parsedGeo;
+                setGeoConstraints(parsedGeo);
               } else {
+                geoConstraintsRef.current = undefined;
                 setGeoConstraints(undefined);
               }
               setStatus('validating');

@@ -22,23 +22,32 @@ import { getOrCreateStudentDeviceNonce, scrubQrUrlFromAddressBar } from './utils
 type View = 'teacher' | 'student';
 type IntegrationType = 'google_sheets' | 'airtable' | 'firebase';
 
-const SCRIPT_URL_KEY = 'attendance-script-url-v58';
-const AUTH_KEY = 'attendance-lecturer-auth-v1';
-const AUTH_TOKEN_KEY = 'attendance-auth-token-v1';
-const VIEW_PREF_KEY = 'attendance-view-pref-v1';
-const KIOSK_PREF_KEY = 'attendance-kiosk-pref-v1';
-const KNOWN_STUDENTS_KEY = 'attendance-known-students-v2';
-const LEGACY_KNOWN_STUDENTS_KEY = 'attendance-known-students-v1';
-const LEGACY_REGISTERED_USERS_KEY = 'attendance-registered-users-v1';
 const LAST_SCAN_DATE_KEY = 'attendance-last-scan-date-v1';
-const CURRENT_ADMIN_NAME_KEY = 'attendance-current-admin-name-v1';
-const CURRENT_USER_ID_KEY = 'attendance-current-user-id-v1';
-const CURRENT_USER_ROLE_KEY = 'attendance-current-user-role-v1';
-const ACTIVE_SESSION_ID_KEY = 'attendance-active-session-id-v1';
-const TEACHER_HISTORY_KEY = 'attendance-teacher-history-v1';
-const ADMIN_EMAIL_KEY = 'attendance-admin-email-v1';
-const ACTIVE_WEEK_KEY = 'attendance-active-week-v2';
-const COURSES_KEY = 'attendance-courses-v1';
+
+const LEGACY_SENSITIVE_STORAGE_KEYS = [
+  'attendance-script-url-v58',
+  'attendance-lecturer-auth-v1',
+  'attendance-auth-token-v1',
+  'attendance-view-pref-v1',
+  'attendance-kiosk-pref-v1',
+  'attendance-known-students-v2',
+  'attendance-known-students-v1',
+  'attendance-registered-users-v1',
+  'attendance-current-admin-name-v1',
+  'attendance-current-user-id-v1',
+  'attendance-current-user-role-v1',
+  'attendance-active-session-id-v1',
+  'attendance-teacher-history-v1',
+  'attendance-admin-email-v1',
+  'attendance-active-week-v2',
+  'attendance-active-week',
+  'attendance-courses-v1',
+  'attendance-course-name',
+  'attendance-integration-type',
+  'airtable-token',
+  'airtable-base-id',
+  'airtable-table-name',
+];
 
 const normCourseKey = (name: string) => name.replace(/\s+/g, ' ').trim().toUpperCase();
 
@@ -122,21 +131,12 @@ const MainApp: React.FC = () => {
       : {}
   );
 
-  const [authToken, setAuthToken] = useState<string>(() => {
-    if (initialDemoSnapshot) return 'demo-sandbox-token';
-    localStorage.removeItem(LEGACY_REGISTERED_USERS_KEY);
-    return localStorage.getItem(AUTH_TOKEN_KEY) || '';
-  });
+  const [authToken, setAuthToken] = useState<string>(() =>
+    initialDemoSnapshot ? 'demo-sandbox-token' : ''
+  );
 
-  const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    if (initialDemoSnapshot) return true;
-    localStorage.removeItem(VIEW_PREF_KEY);
-    localStorage.removeItem(KIOSK_PREF_KEY);
-    if (testEmailParam === 'verified') return false;
-    const auth = localStorage.getItem(AUTH_KEY) === 'true';
-    const savedToken = localStorage.getItem(AUTH_TOKEN_KEY);
-    return auth && Boolean(savedToken);
-  });
+  const [isAuthenticated, setIsAuthenticated] = useState(() => Boolean(initialDemoSnapshot));
+  const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
 
   // Always direct root URL opens to Main Access ('teacher' -> LoginView when unauthenticated),
   // reserving 'student' view strictly for QR scan links (?t=...) or active Kiosk sessions.
@@ -151,23 +151,22 @@ const MainApp: React.FC = () => {
   const [view, setView] = useState<View>(initialView);
   const [isKioskMode, setIsKioskMode] = useState(false);
   const [activeCourse, setActiveCourse] = useState(() =>
-    initialDemoSnapshot ? initialDemoSnapshot.activeCourse : (localStorage.getItem('attendance-course-name') || '')
+    initialDemoSnapshot ? initialDemoSnapshot.activeCourse : ''
   );
-  const [selectedWeek, setSelectedWeek] = useState<string>(() => {
-    if (initialDemoSnapshot) return initialDemoSnapshot.selectedWeek;
-    localStorage.removeItem('attendance-active-week');
-    return localStorage.getItem(ACTIVE_WEEK_KEY) || 'W1';
-  });
-  const [integrationType, setIntegrationType] = useState<IntegrationType>(() => {
-    if (initialDemoSnapshot) return 'google_sheets';
-    return (localStorage.getItem('attendance-integration-type') as IntegrationType) || 'google_sheets';
-  });
+  const [selectedWeek, setSelectedWeek] = useState<string>(() =>
+    initialDemoSnapshot ? initialDemoSnapshot.selectedWeek : 'W1'
+  );
+  const [integrationType, setIntegrationType] = useState<IntegrationType>('google_sheets');
   const [adminEmail, setAdminEmail] = useState<string>(() =>
-    initialDemoSnapshot ? 'demo-admin@university.edu' : (localStorage.getItem(ADMIN_EMAIL_KEY) || '')
+    initialDemoSnapshot ? 'demo-admin@university.edu' : ''
   );
   const [firebaseDatabaseUrl, setFirebaseDatabaseUrl] = useState<string>(() =>
     initialDemoSnapshot ? 'Isolated Demo Sandbox (No Live DB Writes)' : ''
   );
+  const [airtableConfigured, setAirtableConfigured] = useState<boolean>(false);
+  const [airtableFromEnv, setAirtableFromEnv] = useState<boolean>(false);
+  const [airtableBaseId, setAirtableBaseId] = useState<string>('');
+  const [airtableTableName, setAirtableTableName] = useState<string>('Attendance');
   const [scannedStudentSession, setScannedStudentSession] = useState<{
     courseName?: string;
     courseId?: string;
@@ -197,19 +196,13 @@ const MainApp: React.FC = () => {
   );
 
   const [currentAdminName, setCurrentAdminName] = useState(() =>
-    initialDemoSnapshot ? 'admin' : (localStorage.getItem(CURRENT_ADMIN_NAME_KEY) || '')
+    initialDemoSnapshot ? 'admin' : ''
   );
   const [currentUserId, setCurrentUserId] = useState(() =>
-    initialDemoSnapshot ? 'admin' : (localStorage.getItem(CURRENT_USER_ID_KEY) || '')
+    initialDemoSnapshot ? 'admin' : ''
   );
-  const [currentUserRole, setCurrentUserRole] = useState<'admin' | 'lecturer'>(() => {
-    if (initialDemoSnapshot) return 'admin';
-    const savedRole = localStorage.getItem(CURRENT_USER_ROLE_KEY);
-    if (savedRole === 'admin' || savedRole === 'lecturer') return savedRole;
-    return localStorage.getItem(CURRENT_ADMIN_NAME_KEY)?.toLowerCase() === 'admin' ? 'admin' : 'lecturer';
-  });
-  const [activeSessionId, setActiveSessionId] = useState(() =>
-    initialDemoSnapshot ? 'demo_sess_admin' : (localStorage.getItem(ACTIVE_SESSION_ID_KEY) || '')
+  const [currentUserRole, setCurrentUserRole] = useState<'admin' | 'lecturer'>(() =>
+    initialDemoSnapshot ? 'admin' : 'lecturer'
   );
 
   const [attendanceList, setAttendanceList] = useState<Student[]>(() =>
@@ -218,72 +211,25 @@ const MainApp: React.FC = () => {
   const [coLecturerOptions, setCoLecturerOptions] = useState<CollaboratorOption[]>(() =>
     initialDemoSnapshot ? initialDemoSnapshot.coLecturerOptions : []
   );
-  const [teacherHistory, setTeacherHistory] = useState<Student[]>(() => {
-    if (initialDemoSnapshot) return initialDemoSnapshot.teacherHistory;
-    const saved = localStorage.getItem(TEACHER_HISTORY_KEY);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      } catch { /* ignore */ }
-    }
-    return [];
-  });
+  const [teacherHistory, setTeacherHistory] = useState<Student[]>(() =>
+    initialDemoSnapshot ? initialDemoSnapshot.teacherHistory : []
+  );
 
-  const [knownStudents, setKnownStudents] = useState<PreRegisteredStudent[]>(() => {
-    if (initialDemoSnapshot) return initialDemoSnapshot.knownStudents;
-    localStorage.removeItem(LEGACY_KNOWN_STUDENTS_KEY);
-    const saved = localStorage.getItem(KNOWN_STUDENTS_KEY);
-    if (saved !== null) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed;
-        }
-      } catch {
-        console.error('Error loading known students');
-      }
-    }
-    return [];
-  });
+  const [knownStudents, setKnownStudents] = useState<PreRegisteredStudent[]>(() =>
+    initialDemoSnapshot ? initialDemoSnapshot.knownStudents : []
+  );
 
-  const [courses, setCourses] = useState<CourseProfile[]>(() => {
-    if (initialDemoSnapshot) return initialDemoSnapshot.courses;
-    const saved = localStorage.getItem(COURSES_KEY);
-    if (saved) {
-      try {
-        return normalizeCourses(JSON.parse(saved));
-      } catch { /* ignore */ }
-    }
-    const initialCourse = localStorage.getItem('attendance-course-name')?.trim();
-    if (initialCourse) {
-      const now = Date.now();
-      return [{
-        id: initialCourse.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase(),
-        courseName: initialCourse,
-        selectedWeek: localStorage.getItem(ACTIVE_WEEK_KEY) || 'W1',
-        students: [],
-        sharedWith: [],
-        createdAt: now,
-        updatedAt: now,
-      }];
-    }
-    return [];
-  });
+  const [courses, setCourses] = useState<CourseProfile[]>(() =>
+    initialDemoSnapshot ? initialDemoSnapshot.courses : []
+  );
 
   const [scriptUrl, setScriptUrl] = useState<string>(() =>
-    initialDemoSnapshot
-      ? 'https://script.google.com/macros/s/DEMO_SANDBOX_MODE/exec'
-      : (localStorage.getItem(SCRIPT_URL_KEY) || '')
+    initialDemoSnapshot ? 'https://script.google.com/macros/s/DEMO_SANDBOX_MODE/exec' : ''
   );
   const [scriptSecret, setScriptSecret] = useState<string>('');
   const [scriptSecretConfigured, setScriptSecretConfigured] = useState<boolean>(() => Boolean(initialDemoSnapshot));
   const [scriptSecretFromEnv, setScriptSecretFromEnv] = useState<boolean>(false);
-  const [isSheetScriptConfigured, setIsSheetScriptConfigured] = useState<boolean>(() => {
-    if (initialDemoSnapshot) return true;
-    const saved = localStorage.getItem(SCRIPT_URL_KEY) || '';
-    return saved.startsWith('https://script.google.com/') && !saved.endsWith('/dev');
-  });
+  const [isSheetScriptConfigured, setIsSheetScriptConfigured] = useState<boolean>(() => Boolean(initialDemoSnapshot));
 
   const courseEditedAtRef = useRef<number>(0);
   const courseDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -313,80 +259,22 @@ const MainApp: React.FC = () => {
 
   useEffect(() => {
     if (isDemoMode) return;
-    if (authToken) localStorage.setItem(AUTH_TOKEN_KEY, authToken);
-    else localStorage.removeItem(AUTH_TOKEN_KEY);
-  }, [authToken, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    if (currentAdminName) localStorage.setItem(CURRENT_ADMIN_NAME_KEY, currentAdminName);
-    else localStorage.removeItem(CURRENT_ADMIN_NAME_KEY);
-  }, [currentAdminName, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    if (currentUserId) localStorage.setItem(CURRENT_USER_ID_KEY, currentUserId);
-    else localStorage.removeItem(CURRENT_USER_ID_KEY);
-  }, [currentUserId, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem(CURRENT_USER_ROLE_KEY, currentUserRole);
-  }, [currentUserRole, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    if (activeSessionId) localStorage.setItem(ACTIVE_SESSION_ID_KEY, activeSessionId);
-    else localStorage.removeItem(ACTIVE_SESSION_ID_KEY);
-  }, [activeSessionId, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem('attendance-course-name', activeCourse);
-  }, [activeCourse, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem(ACTIVE_WEEK_KEY, selectedWeek);
-  }, [selectedWeek, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem('attendance-integration-type', integrationType);
-  }, [integrationType, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem(ADMIN_EMAIL_KEY, adminEmail);
-  }, [adminEmail, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem(TEACHER_HISTORY_KEY, JSON.stringify(teacherHistory));
-  }, [teacherHistory, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem(KNOWN_STUDENTS_KEY, JSON.stringify(knownStudents));
-  }, [knownStudents, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem(COURSES_KEY, JSON.stringify(courses));
-  }, [courses, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    localStorage.setItem(SCRIPT_URL_KEY, scriptUrl);
-  }, [scriptUrl, isDemoMode]);
+    try {
+      for (const key of LEGACY_SENSITIVE_STORAGE_KEYS) {
+        localStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [isDemoMode]);
 
   const clearClientSession = useCallback((noticeMessage?: string) => {
+    authTokenRef.current = '';
     setIsAuthenticated(false);
     setAuthToken('');
     setCurrentAdminName('');
     setCurrentUserId('');
     setCurrentUserRole('lecturer');
-    setActiveSessionId('');
     setRegisteredUsers([]);
     setCoLecturerOptions([]);
     setAdminSessions([]);
@@ -398,28 +286,25 @@ const MainApp: React.FC = () => {
     setKnownStudents([]);
     setTeacherHistory([]);
     setScriptUrl('');
+    setScriptSecret('');
+    setScriptSecretConfigured(false);
+    setScriptSecretFromEnv(false);
     setAdminEmail('');
     setFirebaseDatabaseUrl('');
+    setAirtableConfigured(false);
+    setAirtableFromEnv(false);
+    setAirtableBaseId('');
+    setAirtableTableName('Attendance');
     hasInitializedUserPrefRef.current = false;
     courseEditedAtRef.current = 0;
-    localStorage.removeItem(AUTH_KEY);
-    localStorage.removeItem(AUTH_TOKEN_KEY);
-    localStorage.removeItem(CURRENT_ADMIN_NAME_KEY);
-    localStorage.removeItem(CURRENT_USER_ID_KEY);
-    localStorage.removeItem(CURRENT_USER_ROLE_KEY);
-    localStorage.removeItem(ACTIVE_SESSION_ID_KEY);
-    localStorage.removeItem(KIOSK_PREF_KEY);
-    localStorage.removeItem(COURSES_KEY);
-    localStorage.removeItem(KNOWN_STUDENTS_KEY);
-    localStorage.removeItem(TEACHER_HISTORY_KEY);
-    localStorage.removeItem(SCRIPT_URL_KEY);
-    localStorage.removeItem(ADMIN_EMAIL_KEY);
-    localStorage.removeItem(ACTIVE_WEEK_KEY);
-    localStorage.removeItem('attendance-course-name');
-    localStorage.removeItem('smart-attendance-classroom-state-v1');
-    localStorage.removeItem('airtable-token');
-    localStorage.removeItem('airtable-base-id');
-    localStorage.removeItem('airtable-table-name');
+    try {
+      for (const key of LEGACY_SENSITIVE_STORAGE_KEYS) {
+        localStorage.removeItem(key);
+      }
+      localStorage.removeItem('smart-attendance-classroom-state-v1');
+    } catch {
+      // Ignore storage errors
+    }
     if (noticeMessage) {
       setActivationNotice({ type: 'error', message: noticeMessage });
     }
@@ -439,7 +324,6 @@ const MainApp: React.FC = () => {
     setCurrentUserRole('admin');
     setCurrentAdminName('admin');
     setCurrentUserId('admin');
-    setActiveSessionId('demo_sess_admin');
     setScannedStudentSession({});
     setCourses(snap.courses);
     setActiveCourse(snap.activeCourse);
@@ -473,7 +357,7 @@ const MainApp: React.FC = () => {
       handleDemoExit();
       return;
     }
-    const activeToken = authTokenRef.current || localStorage.getItem(AUTH_TOKEN_KEY);
+    const activeToken = authTokenRef.current;
     if (activeToken) {
       void fetch('/api/auth/logout', {
         method: 'POST',
@@ -491,7 +375,7 @@ const MainApp: React.FC = () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      const activeToken = authTokenRef.current || localStorage.getItem(AUTH_TOKEN_KEY) || '';
+      const activeToken = authTokenRef.current || '';
       const headers = new Headers(options.headers || {});
       if (activeToken) {
         headers.set('Authorization', `Bearer ${activeToken}`);
@@ -523,6 +407,7 @@ const MainApp: React.FC = () => {
         if (!res.ok || cancelled) return;
         const data = await res.json();
         if (cancelled || !data) return;
+        setNeedsAdminSetup(Boolean(data.needsAdminSetup));
         if (
           data.integrationType === 'google_sheets' ||
           data.integrationType === 'airtable' ||
@@ -538,7 +423,7 @@ const MainApp: React.FC = () => {
 
   const syncAllCloudState = useCallback(async () => {
     if (isDemoMode) return;
-    const activeToken = authTokenRef.current || localStorage.getItem(AUTH_TOKEN_KEY);
+    const activeToken = authTokenRef.current;
     if (!isAuthenticated || !activeToken) return;
     try {
       const res = await apiFetch('/api/dashboard/sync', { cache: 'no-store' });
@@ -589,14 +474,28 @@ const MainApp: React.FC = () => {
           if (typeof data.config.adminEmail === 'string') {
             setAdminEmail(data.config.adminEmail);
           }
+          if (typeof data.config.airtableConfigured === 'boolean') {
+            setAirtableConfigured(data.config.airtableConfigured);
+          }
+          if (typeof data.config.airtableFromEnv === 'boolean') {
+            setAirtableFromEnv(data.config.airtableFromEnv);
+          }
+          if (typeof data.config.airtableBaseId === 'string') {
+            setAirtableBaseId(data.config.airtableBaseId);
+          }
+          if (typeof data.config.airtableTableName === 'string') {
+            setAirtableTableName(data.config.airtableTableName || 'Attendance');
+          }
         } else {
           setScriptUrl('');
           setScriptSecret('');
           setScriptSecretFromEnv(false);
           setFirebaseDatabaseUrl('');
           setAdminEmail('');
-          localStorage.removeItem(SCRIPT_URL_KEY);
-          localStorage.removeItem(ADMIN_EMAIL_KEY);
+          setAirtableConfigured(false);
+          setAirtableFromEnv(false);
+          setAirtableBaseId('');
+          setAirtableTableName('Attendance');
         }
       }
 
@@ -1316,6 +1215,30 @@ const MainApp: React.FC = () => {
     }).catch(() => { /* ignore */ });
   }, [apiFetch]);
 
+  const handleSaveAirtableConfig = useCallback(async (params: {
+    airtableToken?: string;
+    airtableBaseId: string;
+    airtableTableName: string;
+  }): Promise<boolean> => {
+    if (isDemoMode) return true;
+    try {
+      const res = await apiFetch('/api/admin/config', {
+        method: 'PATCH',
+        body: JSON.stringify(params),
+      });
+      if (!res.ok) return false;
+      setAirtableBaseId(params.airtableBaseId.trim());
+      setAirtableTableName(params.airtableTableName.trim() || 'Attendance');
+      if (params.airtableToken && params.airtableToken.trim()) {
+        setAirtableConfigured(Boolean(params.airtableBaseId.trim()));
+      }
+      void syncAllCloudState();
+      return true;
+    } catch {
+      return false;
+    }
+  }, [apiFetch, isDemoMode, syncAllCloudState]);
+
   const syncKnownStudentsToCloud = useCallback((students: PreRegisteredStudent[], targetCourseName?: string) => {
     if (!authTokenRef.current) return;
     courseEditedAtRef.current = Date.now();
@@ -1383,18 +1306,16 @@ const MainApp: React.FC = () => {
   const effectiveStudentCourseId = scannedStudentSession.courseId || courseIdParam || '';
   const effectiveStudentWeek = scannedStudentSession.week || weekParam || selectedWeek;
 
-  // Load course roster when viewing Student QR check-in or switching active course
+  // Load course roster only when authenticated (Kiosk or Lecturer Dashboard)
   useEffect(() => {
-    if (isDemoMode) return;
+    if (isDemoMode || !isAuthenticated) return;
     let cancelled = false;
     const loadRoster = async () => {
       const courseFilter = effectiveStudentCourse;
       const cidFilter = resolveCourseId(courseFilter, effectiveStudentCourseId);
       if (!courseFilter && !cidFilter) return;
-      if (!isAuthenticated && !scannedStudentSession.checkinToken) return;
 
-      // If authenticated and already have course students locally, sync immediately while verifying server
-      if (isAuthenticated && courseFilter) {
+      if (courseFilter) {
         const localCourse =
           (cidFilter ? coursesRef.current.find(c => c.id === cidFilter) : undefined) ||
           coursesRef.current.find(c => normCourseKey(c.courseName) === normCourseKey(courseFilter));
@@ -1407,14 +1328,7 @@ const MainApp: React.FC = () => {
         const params = new URLSearchParams();
         if (courseFilter) params.set('course', courseFilter);
         if (cidFilter) params.set('courseId', cidFilter);
-        const res = isAuthenticated
-          ? await apiFetch(`/api/student/roster?${params.toString()}`, { cache: 'no-store' })
-          : await fetch(`/api/student/roster?${params.toString()}`, {
-              cache: 'no-store',
-              headers: scannedStudentSession.checkinToken
-                ? { 'x-checkin-token': scannedStudentSession.checkinToken }
-                : {},
-            });
+        const res = await apiFetch(`/api/student/roster?${params.toString()}`, { cache: 'no-store' });
         if (!res.ok || cancelled) return;
         const data = await res.json();
         if (!cancelled && Array.isArray(data?.students)) {
@@ -1424,51 +1338,7 @@ const MainApp: React.FC = () => {
     };
     void loadRoster();
     return () => { cancelled = true; };
-  }, [isDemoMode, isAuthenticated, effectiveStudentCourse, effectiveStudentCourseId, scannedStudentSession.checkinToken, apiFetch, resolveCourseId]);
-
-  const formatCloudPayload = useCallback((r: Student) => {
-    const targetWeek = r.week || selectedWeek || 'W1';
-    return {
-      'Student ID': r.studentId,
-      'Name': r.name,
-      'Course Name': r.courseName || 'General Session',
-      'Week': targetWeek,
-      'Status': r.status,
-      '[Course Name Here]': r.courseName || 'General Session',
-      '[Date Here 1]': new Date(r.timestamp).toLocaleDateString(),
-      '[Status Here]': r.status,
-      [targetWeek]: r.status,
-      'Reason': r.absenceReason || '',
-      'Timestamp': new Date(r.timestamp).toISOString(),
-    };
-  }, [selectedWeek]);
-
-  const syncToAirtable = useCallback(async (records: Record<string, Student>) => {
-    if (isDemoMode || integrationType !== 'airtable') return;
-
-    const aToken = localStorage.getItem('airtable-token');
-    const baseId = localStorage.getItem('airtable-base-id');
-    const tableName = localStorage.getItem('airtable-table-name') || 'Attendance';
-
-    if (!aToken || !baseId) return;
-
-    const airtableRecords = Object.values(records).map(r => ({
-      fields: formatCloudPayload(r),
-    }));
-
-    try {
-      await fetch(`https://api.airtable.com/v0/${baseId}/${tableName}`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${aToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ records: airtableRecords }),
-      });
-    } catch (err) {
-      console.error('Airtable sync failed', err);
-    }
-  }, [formatCloudPayload, integrationType, isDemoMode]);
+  }, [isDemoMode, isAuthenticated, effectiveStudentCourse, effectiveStudentCourseId, apiFetch, resolveCourseId]);
 
   const checkAndClearForNewDay = useCallback(() => {
     if (isDemoMode) return;
@@ -1621,17 +1491,13 @@ const MainApp: React.FC = () => {
 
       hasInitializedUserPrefRef.current = false;
       courseEditedAtRef.current = 0;
+      setNeedsAdminSetup(false);
       authTokenRef.current = data.token;
       setAuthToken(data.token);
       setIsAuthenticated(true);
       setCurrentAdminName(data.user.username);
       setCurrentUserId(data.user.id);
       setCurrentUserRole(data.user.role === 'admin' ? 'admin' : 'lecturer');
-      if (data.session?.id) {
-        setActiveSessionId(data.session.id);
-      }
-      localStorage.setItem(AUTH_KEY, 'true');
-      localStorage.setItem(AUTH_TOKEN_KEY, data.token);
       setView('teacher');
       if (data.session) {
         setAdminSessions(prev => [data.session!, ...prev]);
@@ -1645,6 +1511,50 @@ const MainApp: React.FC = () => {
         };
       }
       return { success: false, message: 'Network error while signing in. Please check your connection and try again.' };
+    }
+  };
+
+  const handleSetupAdmin = async (params: {
+    email: string;
+    password: string;
+  }): Promise<{ success: boolean; message?: string }> => {
+    try {
+      const res = await fetch('/api/auth/setup-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(params),
+      });
+      const data = await readJsonSafe<{
+        success?: boolean;
+        message?: string;
+        token?: string;
+        user?: AppUser;
+        session?: AdminSessionActivity;
+      }>(res);
+      if (!res.ok || !data?.success || !data?.token || !data?.user) {
+        return {
+          success: false,
+          message: data?.message || 'Could not initialize administrator account.',
+        };
+      }
+      hasInitializedUserPrefRef.current = false;
+      courseEditedAtRef.current = 0;
+      setNeedsAdminSetup(false);
+      authTokenRef.current = data.token;
+      setAuthToken(data.token);
+      setIsAuthenticated(true);
+      setCurrentAdminName(data.user.username);
+      setCurrentUserId(data.user.id);
+      setCurrentUserRole('admin');
+      if (data.session) {
+        setAdminSessions(prev => [data.session!, ...prev]);
+      }
+      setView('teacher');
+      return { success: true };
+    } catch {
+      return { success: false, message: 'Network error while initializing administrator account.' };
     }
   };
 
@@ -1807,17 +1717,13 @@ const MainApp: React.FC = () => {
       if (res.ok && data?.success && data?.token && data?.user) {
         hasInitializedUserPrefRef.current = false;
         courseEditedAtRef.current = 0;
+        setNeedsAdminSetup(false);
         authTokenRef.current = data.token;
         setAuthToken(data.token);
         setIsAuthenticated(true);
         setCurrentAdminName(data.user.username);
         setCurrentUserId(data.user.id);
         setCurrentUserRole(data.user.role === 'admin' ? 'admin' : 'lecturer');
-        if (data.session?.id) {
-          setActiveSessionId(data.session.id);
-        }
-        localStorage.setItem(AUTH_KEY, 'true');
-        localStorage.setItem(AUTH_TOKEN_KEY, data.token);
         setView('teacher');
         if (data.session) {
           setAdminSessions(prev => [data.session!, ...prev]);
@@ -2085,6 +1991,7 @@ const MainApp: React.FC = () => {
     week: string;
     requirePin?: boolean;
     rotatePin?: boolean;
+    offline?: boolean;
     geoLat?: number;
     geoLng?: number;
     geoRad?: number;
@@ -2106,7 +2013,7 @@ const MainApp: React.FC = () => {
         success: true,
         qrToken: `demo_qr_${now}`,
         iat: now,
-        exp: now + 15000,
+        exp: now + 30000,
         pinRequired: pinReq,
         pin: pinReq ? demoPinRef.current : '',
       };
@@ -2145,7 +2052,8 @@ const MainApp: React.FC = () => {
     requireRegistered = false,
     overrideCourseId?: string,
     checkinToken?: string,
-    pin?: string
+    pin?: string,
+    studentGeo?: { lat: number; lng: number; accuracy: number }
   ): Promise<{ success: boolean; message: string; code?: string }> => {
     checkAndClearForNewDay();
 
@@ -2231,6 +2139,11 @@ const MainApp: React.FC = () => {
             checkinToken,
             pin,
             deviceNonce: getOrCreateStudentDeviceNonce(),
+            ...(studentGeo ? {
+              studentLat: studentGeo.lat,
+              studentLng: studentGeo.lng,
+              studentAccuracy: studentGeo.accuracy,
+            } : {}),
           }),
         });
         const data = await res.json();
@@ -2257,9 +2170,6 @@ const MainApp: React.FC = () => {
         setTeacherHistory(prev =>
           [savedRecord, ...prev.filter(t => !(t.studentId === savedRecord.studentId && t.timestamp === savedRecord.timestamp))]
         );
-        if (integrationType === 'airtable') {
-          await syncToAirtable({ [normSubmittedId]: savedRecord });
-        }
         localStorage.setItem(LAST_SCAN_DATE_KEY, new Date().toISOString().slice(0, 10));
         return { success: true, message: data.message || 'Record submitted successfully.' };
       } catch {
@@ -2315,10 +2225,6 @@ const MainApp: React.FC = () => {
       setTeacherHistory(prev =>
         [studentData, ...prev.filter(t => !(t.studentId.trim().replace(/\s+/g, '').toUpperCase() === savedNormId && t.timestamp === studentData.timestamp))]
       );
-
-      if (integrationType === 'airtable') {
-        await syncToAirtable({ [savedNormId]: studentData });
-      }
 
       const cleanId = savedNormId;
       const cleanName = name.trim().toUpperCase();
@@ -2383,12 +2289,6 @@ const MainApp: React.FC = () => {
         courseId: resolveCourseId(courseName) || undefined,
       }),
     }).catch(() => { /* ignore */ });
-
-    if (integrationType === 'airtable') {
-      const airtableMap: Record<string, Student> = {};
-      removals.forEach(r => { airtableMap[r.studentId] = r; });
-      await syncToAirtable(airtableMap);
-    }
   };
 
   const onBulkStatusUpdate = async (ids: string[], status: string, courseName: string, absenceReason?: string) => {
@@ -2465,9 +2365,6 @@ const MainApp: React.FC = () => {
           week,
         }),
       }).catch(() => { /* ignore */ });
-      if (integrationType === 'airtable') {
-        await syncToAirtable(updatePayload);
-      }
     }
   };
 
@@ -2525,14 +2422,11 @@ const MainApp: React.FC = () => {
       if (isCurrentWeek) {
         setAttendanceList(prev => [{ ...saved }, ...prev.filter(s => s.studentId !== saved.studentId)]);
       }
-      if (integrationType === 'airtable') {
-        await syncToAirtable({ [saved.studentId]: saved });
-      }
       return { success: true };
     } catch {
       return { success: false, message: 'Network error updating matrix cell.' };
     }
-  }, [apiFetch, integrationType, isDemoMode, resolveCourseId, selectedWeek, syncToAirtable]);
+  }, [apiFetch, isDemoMode, resolveCourseId, selectedWeek]);
 
   const handleSendTestRecord = async (courseName: string): Promise<{ success: boolean; message: string }> => {
     if (isDemoMode) {
@@ -2550,19 +2444,6 @@ const MainApp: React.FC = () => {
         }),
       });
       const data = await res.json();
-      if (integrationType === 'airtable' && data?.success) {
-        const testRecord: Student = {
-          name: 'CONNECTION TEST',
-          studentId: 'TEST999',
-          email: 'test@student.edu.my',
-          status: 'P',
-          timestamp: Date.now(),
-          courseName: courseName || 'Connectivity Test',
-          absenceReason: '',
-          week: selectedWeek || 'W1',
-        };
-        await syncToAirtable({ TEST999: testRecord });
-      }
       return { success: Boolean(data?.success), message: data?.message || 'Cloud test failed.' };
     } catch {
       return { success: false, message: 'Cloud test failed.' };
@@ -2619,20 +2500,6 @@ const MainApp: React.FC = () => {
         body: JSON.stringify({ week: selectedWeek }),
       });
       const data = await res.json();
-      if (integrationType === 'airtable' && Array.isArray(data?.records) && data.records.length > 0) {
-        const map: Record<string, Student> = {};
-        for (const rec of data.records as Student[]) {
-          map[rec.studentId] = rec;
-        }
-        await syncToAirtable(map);
-        return {
-          success: true,
-          message: 'Synced pending records to Airtable.',
-          syncedCount: data.records.length,
-          errorCount: 0,
-          total: data.records.length,
-        };
-      }
       return {
         success: Boolean(data?.success),
         message: data?.message || 'Sync complete.',
@@ -2813,6 +2680,11 @@ const MainApp: React.FC = () => {
               integrationType={integrationType}
               onIntegrationTypeChange={handleIntegrationTypeChange}
               firebaseDatabaseUrl={firebaseDatabaseUrl}
+              airtableConfigured={airtableConfigured}
+              airtableFromEnv={airtableFromEnv}
+              airtableBaseId={airtableBaseId}
+              airtableTableName={airtableTableName}
+              onSaveAirtableConfig={handleSaveAirtableConfig}
               teacherHistory={teacherHistory}
               onUpdateMatrixCell={handleUpdateMatrixCell}
               onDeleteHistoryItem={handleDeleteHistoryItem}
@@ -2847,6 +2719,8 @@ const MainApp: React.FC = () => {
             onActivateWithPin={handleActivateWithPin}
             onRequestPasswordReset={handleRequestPasswordReset}
             onConfirmPasswordReset={handleConfirmPasswordReset}
+            needsAdminSetup={needsAdminSetup}
+            onSetupAdmin={handleSetupAdmin}
             activationNotice={activationNotice}
             onDismissActivationNotice={() => setActivationNotice(null)}
           />
@@ -2855,7 +2729,7 @@ const MainApp: React.FC = () => {
         <div className="flex-1 flex flex-col items-center justify-center p-3 sm:p-4 bg-gray-100">
           <div className="w-full max-w-md bg-white rounded-3xl shadow-xl p-5 sm:p-6 border border-gray-100">
             <StudentView
-              markAttendance={(name, id, email, scannedWeek, scannedCourse, scannedCid, checkinTok, pin) =>
+              markAttendance={(name, id, email, scannedWeek, scannedCourse, scannedCid, checkinTok, pin, studentGeo) =>
                 addStudent(
                   name,
                   id,
@@ -2868,7 +2742,8 @@ const MainApp: React.FC = () => {
                   true,
                   scannedCid || effectiveStudentCourseId,
                   checkinTok,
-                  pin
+                  pin,
+                  studentGeo
                 )
               }
               token={token || (isKioskMode ? kioskToken : '')}
@@ -2881,7 +2756,7 @@ const MainApp: React.FC = () => {
               bypassRestrictions={isKioskMode}
               isOfflineScan={isOfflineScan}
               isDemoMode={isDemoMode}
-              knownStudents={knownStudents}
+              knownStudents={isKioskMode || isDemoMode ? knownStudents : []}
               onSessionScanned={(session) => {
                 setScannedStudentSession(session);
               }}
