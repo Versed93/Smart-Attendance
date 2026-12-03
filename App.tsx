@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { TeacherView } from './components/TeacherView';
 import { StudentView } from './components/StudentView';
 import { LoginView } from './components/LoginView';
@@ -2086,7 +2086,7 @@ const MainApp: React.FC = () => {
         success: true,
         qrToken: `demo_qr_${now}`,
         iat: now,
-        exp: now + 30000,
+        exp: now + 60000,
         pinRequired: pinReq,
         pin: pinReq ? demoPinRef.current : '',
       };
@@ -2655,6 +2655,37 @@ const MainApp: React.FC = () => {
 
   const [kioskToken] = useState(() => Date.now().toString());
 
+  const studentGeoConstraints = useMemo(
+    () =>
+      latParam && lngParam
+        ? { lat: parseFloat(latParam), lng: parseFloat(lngParam), radius: radParam ? parseFloat(radParam) : 150 }
+        : undefined,
+    [latParam, lngParam, radParam]
+  );
+
+  const handleSessionScanned = useCallback(
+    (session: { courseName?: string; courseId?: string; week?: string; checkinToken?: string }) => {
+      setScannedStudentSession((prev) => {
+        if (
+          prev.courseName === session.courseName &&
+          prev.courseId === session.courseId &&
+          prev.week === session.week &&
+          prev.checkinToken === session.checkinToken
+        ) {
+          return prev;
+        }
+        return session;
+      });
+    },
+    []
+  );
+
+  const handleSwitchToTeacher = useCallback(() => {
+    setIsKioskMode(false);
+    setScannedStudentSession({});
+    setView('teacher');
+  }, []);
+
   return (
     <div className="min-h-screen bg-gray-100 flex flex-col font-sans antialiased">
       {isDemoMode && (
@@ -2837,19 +2868,13 @@ const MainApp: React.FC = () => {
               courseName={effectiveStudentCourse || undefined}
               courseId={effectiveStudentCourseId || undefined}
               week={effectiveStudentWeek}
-              geoConstraints={latParam && lngParam ? { lat: parseFloat(latParam), lng: parseFloat(lngParam), radius: radParam ? parseFloat(radParam) : 150 } : undefined}
+              geoConstraints={studentGeoConstraints}
               bypassRestrictions={isKioskMode}
               isOfflineScan={isOfflineScan}
               isDemoMode={isDemoMode}
               knownStudents={isKioskMode || isDemoMode ? knownStudents : []}
-              onSessionScanned={(session) => {
-                setScannedStudentSession(session);
-              }}
-              onSwitchToTeacher={() => {
-                setIsKioskMode(false);
-                setScannedStudentSession({});
-                setView('teacher');
-              }}
+              onSessionScanned={handleSessionScanned}
+              onSwitchToTeacher={handleSwitchToTeacher}
             />
           </div>
         </div>

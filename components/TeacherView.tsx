@@ -843,7 +843,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     void refreshToken();
     const interval = setInterval(() => {
       void refreshToken();
-    }, 15000);
+    }, 20000);
     return () => {
       cancelled = true;
       clearInterval(interval);
@@ -3118,7 +3118,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 <canvas ref={canvasRef} className="max-w-full max-h-full rounded-2xl" />
                 <div className="absolute top-2 right-2 flex items-center gap-1.5 bg-green-500 text-white px-3 py-1 rounded-full text-[9px] font-bold animate-pulse tabular-nums">
                   <div className="w-1.5 h-1.5 bg-white rounded-full"></div>
-                  LIVE · {signedQrState ? `${Math.max(0, Math.ceil((signedQrState.exp - currentTime.getTime()) / 1000))}s` : '30s'}
+                  LIVE · {signedQrState ? `${Math.max(0, Math.ceil((signedQrState.exp - currentTime.getTime()) / 1000))}s` : '60s'}
                 </div>
             </div>
 
@@ -3131,7 +3131,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   <div className="min-w-0">
                     <p className="text-[11px] font-bold text-gray-900 leading-tight">Anti-Proxy Guard</p>
                     <p className="text-[10px] font-semibold text-gray-500 truncate tabular-nums">
-                      15s QR rotation · 30s grace {signedQrState ? '· active' : '· connecting...'}
+                      20s QR rotation · 60s scan window {signedQrState ? '· active' : '· connecting...'}
                     </p>
                   </div>
                 </div>

@@ -230,7 +230,7 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(replaySession.body.authenticated).toBe(false);
   });
 
-  it('keeps QR tokens valid across the 15s rotation / 30s grace window and rejects expired, tampered, or shared tokens', async () => {
+  it('keeps QR tokens valid across the 20s rotation / 60s scan window and grants 10m form completion time', async () => {
     vi.useFakeTimers();
     const baseTime = new Date('2026-12-01T08:00:00.000Z').getTime();
     vi.setSystemTime(baseTime);
@@ -249,11 +249,11 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
         requirePin: false,
       });
     expect(tokenRes.status).toBe(200);
-    expect(tokenRes.body.ttlMs).toBe(30000);
+    expect(tokenRes.body.ttlMs).toBe(60000);
     const sig = String(tokenRes.body.qrToken);
 
-    // At +18s (past the 15s visual rotation, inside 30s server validity), verification succeeds
-    vi.setSystemTime(baseTime + 18000);
+    // At +45s (past the 20s visual rotation, inside 60s server scan window), verification succeeds
+    vi.setSystemTime(baseTime + 45000);
     const validRes = await request(app)
       .post('/api/qr/verify')
       .send({ sig, deviceNonce: 'device-nonce-abcdef1234567890' });
@@ -276,13 +276,26 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(sharedRes.status).toBe(403);
     expect(sharedRes.body.code).toBe('QR_SHARED_PLATFORM_BLOCKED');
 
-    // At +31s, token expires
-    vi.setSystemTime(baseTime + 31000);
+    // At +61s, unscanned QR token expires
+    vi.setSystemTime(baseTime + 61000);
     const expiredRes = await request(app)
       .post('/api/qr/verify')
       .send({ sig, deviceNonce: 'device-nonce-abcdef1234567890' });
     expect(expiredRes.status).toBe(410);
     expect(expiredRes.body.code).toBe('QR_EXPIRED');
+
+    // However, the already-verified student still has plenty of time (5 minutes later) to finish filling the form
+    vi.setSystemTime(baseTime + 45000 + 5 * 60 * 1000);
+    const slowStudentSubmit = await request(app)
+      .post('/api/student/checkin')
+      .send({
+        name: 'ALICE TAN',
+        studentId: 'BCS2301001',
+        checkinToken: String(validRes.body.checkinToken),
+        deviceNonce: 'device-nonce-abcdef1234567890',
+      });
+    expect(slowStudentSubmit.status).toBe(200);
+    expect(slowStudentSubmit.body.success).toBe(true);
   });
 
   it('enforces server-side GPS geofence, 75m accuracy cap, single-use replay prevention, and PIN lockout', async () => {
@@ -414,7 +427,7 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(fifthBadPin.body.code).toBe('GRANT_EXPIRED');
   });
 
-  it('supports shared campus Wi-Fi NAT bursts while throttling abusive single devices', async () => {
+  it('supports large-class shared campus Wi-Fi NAT bursts while throttling abusive single devices', async () => {
     const app = createApiApp();
     const { cookieHeader } = await setupAdminAndGetCookie(app);
 
@@ -425,8 +438,8 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
       .send({ courseName: 'CS101 SOFTWARE ENGINEERING', week: 'W1', requirePin: false });
     const sig = String(qrRes.body.qrToken);
 
-    // 140 distinct students behind the same campus NAT IP should all succeed
-    for (let i = 0; i < 140; i++) {
+    // 320 distinct students behind the same campus NAT IP should all verify smoothly
+    for (let i = 0; i < 320; i++) {
       const res = await request(app)
         .post('/api/qr/verify')
         .set('X-Forwarded-For', '203.0.113.10')
@@ -434,9 +447,9 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
       expect(res.status).toBe(200);
     }
 
-    // One abusive device spamming > 25 scans/min gets throttled
+    // One abusive device spamming > 40 scans/min gets throttled
     const spamNonce = 'abusive-spam-device-00000001';
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 40; i++) {
       const okRes = await request(app)
         .post('/api/qr/verify')
         .set('X-Forwarded-For', '203.0.113.10')

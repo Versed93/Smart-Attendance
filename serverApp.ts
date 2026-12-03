@@ -447,8 +447,9 @@ async function verifyPinChallengeToken(token: string): Promise<PinChallengePaylo
   }
 }
 
-const QR_TOKEN_VALIDITY_MS = 30 * 1000;
-const CHECKIN_GRANT_VALIDITY_MS = 2 * 60 * 1000;
+const QR_TOKEN_VALIDITY_MS = 60 * 1000;
+const CHECKIN_GRANT_VALIDITY_MS = 10 * 60 * 1000;
+const PIN_CACHE_TTL_MS = 3000;
 
 function computeClientDeviceHash(deviceNonce: unknown, userAgent: unknown): string {
   const cleanNonce = typeof deviceNonce === 'string' ? deviceNonce.trim() : '';
@@ -497,7 +498,7 @@ interface ClassroomPinConfig {
   updatedBy?: string;
 }
 
-const activePinCache = new Map<string, ClassroomPinConfig>();
+const activePinCache = new Map<string, { config: ClassroomPinConfig; fetchedAt: number }>();
 const usedScanNonces = new Map<string, number>();
 const checkinGrantPinFailures = new Map<string, number>();
 const revokedSessionsCache = new Map<string, number>();
@@ -638,16 +639,21 @@ function buildLiveSessionPath(params: {
 }
 
 async function readPinConfig(sessionKey: string): Promise<ClassroomPinConfig | null> {
+  const cached = activePinCache.get(sessionKey);
+  const now = Date.now();
+  if (cached && now - cached.fetchedAt < PIN_CACHE_TTL_MS) {
+    return cached.config;
+  }
   try {
     const remote = await fbGet<ClassroomPinConfig>(`classroom_pins/${sessionKey}`);
     if (remote && typeof remote === 'object' && typeof remote.pin === 'string') {
-      activePinCache.set(sessionKey, remote);
+      activePinCache.set(sessionKey, { config: remote, fetchedAt: now });
       return remote;
     }
   } catch {
     // Fall back to in-memory cache if DB read temporarily fails
   }
-  return activePinCache.get(sessionKey) || null;
+  return cached?.config || null;
 }
 
 async function getOrUpdatePinConfig(params: {
@@ -672,7 +678,7 @@ async function getOrUpdatePinConfig(params: {
       updatedAt: now,
       updatedBy: params.updatedBy || existing?.updatedBy,
     };
-    activePinCache.set(params.sessionKey, nextConfig);
+    activePinCache.set(params.sessionKey, { config: nextConfig, fetchedAt: now });
     await fbPut(`classroom_pins/${params.sessionKey}`, nextConfig).catch(() => { /* ignore */ });
     return nextConfig;
   }
@@ -2170,10 +2176,10 @@ export function createApiApp(): express.Express {
   app.use(express.json({ limit: '5mb' }));
 
   const authLimiter = createRateLimiter({ windowMs: 5 * 60 * 1000, max: 15, keyPrefix: 'auth' });
-  const qrIpLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 600, keyPrefix: 'qr-ip' });
+  const qrIpLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 3000, keyPrefix: 'qr-ip' });
   const qrDeviceLimiter = createRateLimiter({
     windowMs: 60 * 1000,
-    max: 25,
+    max: 40,
     keyPrefix: 'qr-dev',
     skip: (req) => {
       if (String(req.headers.authorization || '').startsWith('Bearer ') || req.body?.kioskMode === true) {
@@ -3068,7 +3074,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // 7.5. Server-Signed Short-Lived QR Issuance (30s) & Student Verification
+  // 7.5. Server-Signed Short-Lived QR Issuance (60s) & Student Verification
   app.post('/api/qr/token', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const auth = req.auth!;
@@ -3197,7 +3203,7 @@ export function createApiApp(): express.Express {
         res.status(410).json({
           success: false,
           code: 'QR_EXPIRED',
-          message: 'QR Code expired (30s live limit). Photos or shared codes cannot be used—scan the newest live QR in class.',
+          message: 'QR Code expired (60s scan window). Photos or shared codes cannot be used—scan the newest live QR in class.',
         });
         return;
       }

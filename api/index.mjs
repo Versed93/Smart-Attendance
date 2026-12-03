@@ -448,8 +448,9 @@ async function verifyPinChallengeToken(token) {
     return null;
   }
 }
-var QR_TOKEN_VALIDITY_MS = 30 * 1e3;
-var CHECKIN_GRANT_VALIDITY_MS = 2 * 60 * 1e3;
+var QR_TOKEN_VALIDITY_MS = 60 * 1e3;
+var CHECKIN_GRANT_VALIDITY_MS = 10 * 60 * 1e3;
+var PIN_CACHE_TTL_MS = 3e3;
 function computeClientDeviceHash(deviceNonce, userAgent) {
   const cleanNonce = typeof deviceNonce === "string" ? deviceNonce.trim() : "";
   if (!cleanNonce || cleanNonce.length < 16) return "";
@@ -577,15 +578,20 @@ function buildLiveSessionPath(params) {
   return seg ? `${getSessionDateId()}_${seg}` : getSessionDateId();
 }
 async function readPinConfig(sessionKey) {
+  const cached = activePinCache.get(sessionKey);
+  const now = Date.now();
+  if (cached && now - cached.fetchedAt < PIN_CACHE_TTL_MS) {
+    return cached.config;
+  }
   try {
     const remote = await fbGet(`classroom_pins/${sessionKey}`);
     if (remote && typeof remote === "object" && typeof remote.pin === "string") {
-      activePinCache.set(sessionKey, remote);
+      activePinCache.set(sessionKey, { config: remote, fetchedAt: now });
       return remote;
     }
   } catch {
   }
-  return activePinCache.get(sessionKey) || null;
+  return cached?.config || null;
 }
 async function getOrUpdatePinConfig(params) {
   const existing = await readPinConfig(params.sessionKey);
@@ -601,7 +607,7 @@ async function getOrUpdatePinConfig(params) {
       updatedAt: now,
       updatedBy: params.updatedBy || existing?.updatedBy
     };
-    activePinCache.set(params.sessionKey, nextConfig);
+    activePinCache.set(params.sessionKey, { config: nextConfig, fetchedAt: now });
     await fbPut(`classroom_pins/${params.sessionKey}`, nextConfig).catch(() => {
     });
     return nextConfig;
@@ -1771,10 +1777,10 @@ function createApiApp() {
   });
   app2.use(express.json({ limit: "5mb" }));
   const authLimiter = createRateLimiter({ windowMs: 5 * 60 * 1e3, max: 15, keyPrefix: "auth" });
-  const qrIpLimiter = createRateLimiter({ windowMs: 60 * 1e3, max: 600, keyPrefix: "qr-ip" });
+  const qrIpLimiter = createRateLimiter({ windowMs: 60 * 1e3, max: 3e3, keyPrefix: "qr-ip" });
   const qrDeviceLimiter = createRateLimiter({
     windowMs: 60 * 1e3,
-    max: 25,
+    max: 40,
     keyPrefix: "qr-dev",
     skip: (req) => {
       if (String(req.headers.authorization || "").startsWith("Bearer ") || req.body?.kioskMode === true) {
@@ -2675,7 +2681,7 @@ function createApiApp() {
         res.status(410).json({
           success: false,
           code: "QR_EXPIRED",
-          message: "QR Code expired (30s live limit). Photos or shared codes cannot be used\u2014scan the newest live QR in class."
+          message: "QR Code expired (60s scan window). Photos or shared codes cannot be used\u2014scan the newest live QR in class."
         });
         return;
       }

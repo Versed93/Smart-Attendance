@@ -155,7 +155,22 @@ export const StudentView: React.FC<StudentViewProps> = ({
   const scannedWeekRef = useRef<string | undefined>(scannedWeek);
   const geoConstraintsRef = useRef<{ lat: number; lng: number; radius: number } | undefined>(geoConstraints);
   const verifiedGpsRef = useRef<{ lat: number; lng: number; accuracy: number } | null>(null);
+  const onSessionScannedRef = useRef(onSessionScanned);
+  const verifiedScanRef = useRef<{
+    key: string;
+    checkinToken: string;
+    pinRequired: boolean;
+    offlineMode: boolean;
+    courseName?: string;
+    courseId?: string;
+    week?: string;
+    geoConstraints?: { lat: number; lng: number; radius: number };
+  } | null>(null);
   const [activeSuggestionField, setActiveSuggestionField] = useState<'id' | 'name' | null>(null);
+
+  useEffect(() => {
+    onSessionScannedRef.current = onSessionScanned;
+  }, [onSessionScanned]);
 
   const activateQrSecurityLock = useCallback(
     (reason: string, persistentPlatform = false) => {
@@ -434,80 +449,114 @@ export const StudentView: React.FC<StudentViewProps> = ({
         let effectiveGeo = geoConstraintsRef.current;
 
         if (!bypassRestrictions && !isDemoMode) {
-          try {
-            const deviceNonce = getOrCreateStudentDeviceNonce();
-            const res = await fetch('/api/qr/verify', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                sig: qrSig,
-                t: token,
-                courseName: courseNameRef.current || '',
-                courseId: courseIdRef.current || '',
-                week: scannedWeekRef.current || '',
-                deviceNonce,
-              }),
-            });
-            const data = await res.json().catch(() => null);
-            if (cancelled) return;
-            if (!res.ok || !data?.success || !data?.checkinToken) {
-              setCheckinToken('');
-              if (data?.code === 'QR_SHARED_PLATFORM_BLOCKED' || data?.code === 'QR_SECURITY_BLOCKED') {
-                activateQrSecurityLock(
-                  data?.message || 'QR attendance blocked due to photo/share violation.'
-                );
-                return;
-              }
-              setStatus('error');
-              setMessage(
-                data?.message ||
-                  'QR Code expired (30s limit). Photos or shared codes cannot be used—scan the newest live code in class.'
-              );
-              return;
-            }
-            setCheckinToken(data.checkinToken);
-            setPinRequired(Boolean(data.pinRequired));
-            setIsOfflineScan(Boolean(data.offlineMode));
-            if (data.courseName) {
-              courseNameRef.current = data.courseName;
-              setCourseName(data.courseName);
-            }
-            if (data.courseId) {
-              courseIdRef.current = data.courseId;
-              setCourseId(data.courseId);
-            }
-            if (data.week) {
-              scannedWeekRef.current = data.week;
-              setScannedWeek(data.week);
-            }
-            if (
-              data.geoConstraints &&
-              typeof data.geoConstraints.lat === 'number' &&
-              typeof data.geoConstraints.lng === 'number'
-            ) {
-              effectiveGeo = {
-                lat: data.geoConstraints.lat,
-                lng: data.geoConstraints.lng,
-                radius:
-                  typeof data.geoConstraints.radius === 'number' && data.geoConstraints.radius > 0
-                    ? data.geoConstraints.radius
-                    : 150,
-              };
+          const scanKey = `${token}::${qrSig}`;
+          const cachedVerification =
+            verifiedScanRef.current && verifiedScanRef.current.key === scanKey
+              ? verifiedScanRef.current
+              : null;
+
+          if (cachedVerification) {
+            setCheckinToken(cachedVerification.checkinToken);
+            setPinRequired(cachedVerification.pinRequired);
+            setIsOfflineScan(cachedVerification.offlineMode);
+            if (cachedVerification.geoConstraints) {
+              effectiveGeo = cachedVerification.geoConstraints;
               geoConstraintsRef.current = effectiveGeo;
               setGeoConstraints(effectiveGeo);
             }
-            onSessionScanned?.({
-              courseName: data.courseName || courseNameRef.current || undefined,
-              courseId: data.courseId || courseIdRef.current || undefined,
-              week: data.week || scannedWeekRef.current || undefined,
-              checkinToken: data.checkinToken,
-            });
-          } catch {
-            if (cancelled) return;
-            setStatus('error');
-            setMessage('Could not verify QR code with server. Please scan again.');
-            return;
+          } else {
+            try {
+              const deviceNonce = getOrCreateStudentDeviceNonce();
+              const res = await fetch('/api/qr/verify', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  sig: qrSig,
+                  t: token,
+                  courseName: courseNameRef.current || '',
+                  courseId: courseIdRef.current || '',
+                  week: scannedWeekRef.current || '',
+                  deviceNonce,
+                }),
+              });
+              const data = await res.json().catch(() => null);
+              if (cancelled) return;
+              if (!res.ok || !data?.success || !data?.checkinToken) {
+                verifiedScanRef.current = null;
+                setCheckinToken('');
+                if (data?.code === 'QR_SHARED_PLATFORM_BLOCKED' || data?.code === 'QR_SECURITY_BLOCKED') {
+                  activateQrSecurityLock(
+                    data?.message || 'QR attendance blocked due to photo/share violation.'
+                  );
+                  return;
+                }
+                setStatus('error');
+                setMessage(
+                  data?.message ||
+                    'QR Code expired (60s scan window). Photos or shared codes cannot be used—scan the newest live code in class.'
+                );
+                return;
+              }
+              setCheckinToken(data.checkinToken);
+              setPinRequired(Boolean(data.pinRequired));
+              setIsOfflineScan(Boolean(data.offlineMode));
+              if (data.courseName) {
+                courseNameRef.current = data.courseName;
+                setCourseName(data.courseName);
+              }
+              if (data.courseId) {
+                courseIdRef.current = data.courseId;
+                setCourseId(data.courseId);
+              }
+              if (data.week) {
+                scannedWeekRef.current = data.week;
+                setScannedWeek(data.week);
+              }
+              if (
+                data.geoConstraints &&
+                typeof data.geoConstraints.lat === 'number' &&
+                typeof data.geoConstraints.lng === 'number'
+              ) {
+                effectiveGeo = {
+                  lat: data.geoConstraints.lat,
+                  lng: data.geoConstraints.lng,
+                  radius:
+                    typeof data.geoConstraints.radius === 'number' && data.geoConstraints.radius > 0
+                      ? data.geoConstraints.radius
+                      : 150,
+                };
+                geoConstraintsRef.current = effectiveGeo;
+                setGeoConstraints(effectiveGeo);
+              }
+              verifiedScanRef.current = {
+                key: scanKey,
+                checkinToken: data.checkinToken,
+                pinRequired: Boolean(data.pinRequired),
+                offlineMode: Boolean(data.offlineMode),
+                courseName: data.courseName || courseNameRef.current || undefined,
+                courseId: data.courseId || courseIdRef.current || undefined,
+                week: data.week || scannedWeekRef.current || undefined,
+                geoConstraints: effectiveGeo,
+              };
+              onSessionScannedRef.current?.({
+                courseName: data.courseName || courseNameRef.current || undefined,
+                courseId: data.courseId || courseIdRef.current || undefined,
+                week: data.week || scannedWeekRef.current || undefined,
+                checkinToken: data.checkinToken,
+              });
+            } catch {
+              if (cancelled) return;
+              setStatus('error');
+              setMessage('Could not verify QR code with server. Please scan again.');
+              return;
+            }
           }
+        } else {
+          onSessionScannedRef.current?.({
+            courseName: courseNameRef.current || undefined,
+            courseId: courseIdRef.current || undefined,
+            week: scannedWeekRef.current || undefined,
+          });
         }
 
         if (effectiveGeo && !bypassRestrictions) {
@@ -519,7 +568,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
     void checkStatus();
     return () => { cancelled = true; };
-  }, [activateQrSecurityLock, bypassRestrictions, isDemoMode, onSessionScanned, qrSig, requestGpsVerification, token]);
+  }, [activateQrSecurityLock, bypassRestrictions, isDemoMode, qrSig, requestGpsVerification, token]);
 
   useEffect(() => {
     if (status === 'show-student-qr' && canvasRef.current && studentQrData) {
@@ -825,6 +874,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
               setFormError('');
               setClassroomPinInput('');
               setCheckinToken('');
+              verifiedScanRef.current = null;
               verifiedGpsRef.current = null;
               autoFillRef.current = {};
               setActiveSuggestionField(null);
@@ -837,11 +887,6 @@ export const StudentView: React.FC<StudentViewProps> = ({
               if (c) setCourseName(c);
               if (cid) setCourseId(cid);
               if (w) setScannedWeek(w);
-              onSessionScanned?.({
-                courseName: c || undefined,
-                courseId: cid || undefined,
-                week: w || undefined,
-              });
               setIsOfflineScan(isDemoMode || bypassRestrictions ? offline : false);
               if (lat && lng && !isNaN(parseFloat(lat)) && !isNaN(parseFloat(lng))) {
                 const parsedGeo = {
@@ -1154,6 +1199,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
           type="button"
           onClick={() => {
             window.history.replaceState({}, '', window.location.pathname);
+            verifiedScanRef.current = null;
+            verifiedGpsRef.current = null;
+            setCheckinToken('');
+            setQrSig('');
             setToken('');
             setStatus('landing');
           }}
@@ -1175,9 +1224,13 @@ export const StudentView: React.FC<StudentViewProps> = ({
           type="button"
           onClick={() => {
             window.history.replaceState({}, '', window.location.pathname);
+            verifiedScanRef.current = null;
+            verifiedGpsRef.current = null;
             setName('');
             setStudentId('');
             setFormError('');
+            setCheckinToken('');
+            setQrSig('');
             setToken('');
             setStatus('landing');
           }}
@@ -1279,7 +1332,23 @@ export const StudentView: React.FC<StudentViewProps> = ({
         <div className="w-20 h-20 bg-red-50 text-red-500 rounded-3xl flex items-center justify-center mx-auto mb-6"><ExclamationTriangleIcon className="w-12 h-12" /></div>
         <h2 className="text-2xl font-bold text-gray-900 mb-2">Unable to Process</h2>
         <p className="text-sm text-gray-500 font-bold mb-8 px-6">{message}</p>
-        <button onClick={() => { window.history.replaceState({}, '', window.location.pathname); setToken(''); setStatus('landing'); }} className="w-full bg-red-600 text-white font-bold py-4 rounded-xl hover:bg-red-700 transition-all active:scale-95 shadow-lg uppercase tracking-widest text-xs">Try Scanning Again</button>
+        <button
+          type="button"
+          onClick={() => {
+            window.history.replaceState({}, '', window.location.pathname);
+            verifiedScanRef.current = null;
+            verifiedGpsRef.current = null;
+            setCheckinToken('');
+            setQrSig('');
+            setToken('');
+            setMessage('');
+            setFormError('');
+            setStatus('landing');
+          }}
+          className="w-full bg-red-600 text-white font-bold py-4 rounded-xl hover:bg-red-700 transition-all active:scale-95 shadow-lg uppercase tracking-widest text-xs"
+        >
+          Try Scanning Again
+        </button>
       </div>
     );
   }
@@ -1301,8 +1370,12 @@ export const StudentView: React.FC<StudentViewProps> = ({
               setStudentId('');
               onSwitchToTeacher?.();
             } else {
+              verifiedScanRef.current = null;
+              verifiedGpsRef.current = null;
               setName('');
               setStudentId('');
+              setCheckinToken('');
+              setQrSig('');
               setToken('');
               setStatus('landing');
             }

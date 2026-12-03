@@ -15,11 +15,16 @@ export const QrScanner: React.FC<QrScannerProps> = ({ onScan, onClose, onSecurit
   const streamRef = useRef<MediaStream | null>(null);
   const cameraReadyRef = useRef(false);
   const onViolationRef = useRef(onSecurityViolation);
+  const onScanRef = useRef(onScan);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     onViolationRef.current = onSecurityViolation;
   }, [onSecurityViolation]);
+
+  useEffect(() => {
+    onScanRef.current = onScan;
+  }, [onScan]);
 
   useEffect(() => {
     const triggerViolation = (reason: string) => {
@@ -101,7 +106,7 @@ export const QrScanner: React.FC<QrScannerProps> = ({ onScan, onClose, onSecurit
             });
 
             if (code) {
-                onScan(code.data);
+                onScanRef.current(code.data);
                 return; // Stop scanning after a successful scan
             }
         }
@@ -157,7 +162,7 @@ export const QrScanner: React.FC<QrScannerProps> = ({ onScan, onClose, onSecurit
         videoEl.srcObject = null;
       }
     };
-  }, [onScan]);
+  }, []);
 
   return (
     <div
