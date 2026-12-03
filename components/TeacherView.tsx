@@ -10,8 +10,15 @@ import type {
   SheetTabCandidate,
   SheetTabOwnershipResult,
   SyncSheetCoursesResult,
+  SupportInquiry,
+  SupportInquiryCategory,
   UserNotification,
 } from '../types';
+import {
+  SupportInquiryModal,
+  type SubmitSupportInquiryPayload,
+  type SubmitSupportInquiryResult,
+} from './SupportInquiryModal';
 import type { PreRegisteredStudent } from '../studentList';
 import QRCode from 'qrcode';
 import { BrandLogoIcon } from './icons/BrandLogoIcon';
@@ -35,6 +42,7 @@ import { TrashIcon } from './icons/TrashIcon';
 import { HistoryIcon } from './icons/HistoryIcon';
 import { ListBulletIcon } from './icons/ListBulletIcon';
 import { ChevronDownIcon } from './icons/ChevronDownIcon';
+import { ShieldCheckIcon } from './icons/ShieldCheckIcon';
 import { ClassroomDisplay } from './ClassroomDisplay';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
@@ -167,6 +175,14 @@ interface TeacherViewProps {
   onClearUserNotifications?: () => Promise<void> | void;
   onSendTestAdminEmail?: (targetEmail?: string) => Promise<{ success: boolean; message: string }>;
   onRequestAccountDeletion?: (params: { usernameOrEmail: string; reason: string }) => Promise<{ success: boolean; message: string }>;
+  supportInquiries?: SupportInquiry[];
+  onSubmitSupportInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
+  onUpdateSupportInquiry?: (
+    inquiryId: string,
+    patch: { read?: boolean; status?: 'open' | 'resolved'; adminReply?: string }
+  ) => Promise<{ success: boolean; error?: string }>;
+  onDeleteSupportInquiry?: (inquiryId: string) => Promise<void> | void;
+  onClearResolvedSupportInquiries?: () => Promise<void> | void;
   onIssueQrToken?: (params: {
     courseName: string;
     courseId?: string;
@@ -188,6 +204,7 @@ interface TeacherViewProps {
 }
 
 const WEEKS = Array.from({ length: 14 }, (_, i) => `W${i + 1}`);
+const QR_ROTATION_INTERVAL_MS = 15 * 1000;
 
 export const TeacherView: React.FC<TeacherViewProps> = ({ 
   attendanceList, 
@@ -259,6 +276,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onClearUserNotifications,
   onSendTestAdminEmail,
   onRequestAccountDeletion,
+  supportInquiries = [],
+  onSubmitSupportInquiry,
+  onUpdateSupportInquiry,
+  onDeleteSupportInquiry,
+  onClearResolvedSupportInquiries,
   onIssueQrToken,
 }) => {
   const isAdmin = currentUserRole === 'admin' || currentAdminName?.toLowerCase() === 'admin';
@@ -270,6 +292,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     onCourseChange(next);
   };
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [showAdminControlModal, setShowAdminControlModal] = useState<boolean>(false);
+  const [showAdminInboxModal, setShowAdminInboxModal] = useState<boolean>(false);
   const [showUserNotificationsModal, setShowUserNotificationsModal] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'teacher' | 'classroom'>('teacher');
   const [isExtendedClassroomOpen, setIsExtendedClassroomOpen] = useState(false);
@@ -297,20 +321,30 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   } | null>(null);
   const [isSavingMatrixCell, setIsSavingMatrixCell] = useState(false);
   const [adminPanelTab, setAdminPanelTab] = useState<'activity' | 'users' | 'notifications'>('activity');
-  const [isAdminControlExpanded, setIsAdminControlExpanded] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || isDemoClassroomMode()) return true;
-    return localStorage.getItem('smart-attendance-admin-panel-open') !== 'false';
-  });
-  const toggleAdminControlExpanded = useCallback(() => {
-    setIsAdminControlExpanded((prev) => {
-      const next = !prev;
-      if (!isDemoClassroomMode() && typeof window !== 'undefined') {
-        try {
-          localStorage.setItem('smart-attendance-admin-panel-open', next ? 'true' : 'false');
-        } catch { /* ignore */ }
-      }
-      return next;
-    });
+  const [showSupportModal, setShowSupportModal] = useState(false);
+  const [supportInboxFilter, setSupportInboxFilter] = useState<'all' | 'unread' | 'open' | 'resolved'>('all');
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replyingInquiryId, setReplyingInquiryId] = useState<string | null>(null);
+  const unreadSupportInquiries = useMemo(
+    () => supportInquiries.filter((item) => !item.read),
+    [supportInquiries]
+  );
+  const openSupportInquiriesCount = useMemo(
+    () => supportInquiries.filter((item) => item.status === 'open').length,
+    [supportInquiries]
+  );
+  const unreadAdminNotifications = useMemo(
+    () => adminNotifications.filter((n) => !n.read),
+    [adminNotifications]
+  );
+  const pendingUsersCount = useMemo(
+    () => registeredUsers.filter((u) => u.status === 'pending' || u.status === 'approved_pending_pin').length,
+    [registeredUsers]
+  );
+  const adminAttentionCount =
+    pendingUsersCount + unreadAdminNotifications.length;
+  const openAdminInbox = useCallback(() => {
+    setShowAdminInboxModal(true);
   }, []);
   const [adminEmailInput, setAdminEmailInput] = useState(adminEmail);
   const [isTestingAdminEmail, setIsTestingAdminEmail] = useState(false);
@@ -348,11 +382,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     qrToken: string;
     iat: number;
     exp: number;
+    rotateAt: number;
     pinRequired: boolean;
     pin: string;
     configKey: string;
   } | null>(null);
   const signedQrRef = useRef<typeof signedQrState>(null);
+  const lastIssuedConfigKeyRef = useRef<string>('');
+  const pendingConfigIssueRef = useRef<string | null>(null);
   const [listSearchTerm, setListSearchTerm] = useState('');
   const [studentSortBy, setStudentSortBy] = useState<'id' | 'name' | 'status'>('id');
   const [attendanceFilterMode, setAttendanceFilterMode] = useState<'all' | 'present' | 'absent_unscanned' | 'not_scanned'>('all');
@@ -786,38 +823,66 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     return courses.find((c) => c.courseName.trim().toUpperCase() === courseName.trim().toUpperCase())?.id || '';
   }, [courseName, courses]);
 
+  const buildSessionQrConfigKey = useCallback(
+    (effectivePin: boolean) => {
+      const geoKey =
+        isGeoEnabled && teacherLocation
+          ? `${teacherLocation.lat.toFixed(5)},${teacherLocation.lng.toFixed(5)}`
+          : 'nogeo';
+      return `${courseName || 'General Session'}|${matchedCourseId}|${selectedWeek || 'W1'}|${effectivePin ? 'pin' : 'nopin'}|${isOfflineMode ? 'offline' : 'online'}|${geoKey}`;
+    },
+    [courseName, matchedCourseId, selectedWeek, isOfflineMode, isGeoEnabled, teacherLocation]
+  );
+
+  const sessionQrConfigKey = useMemo(
+    () => buildSessionQrConfigKey(pinRequired),
+    [buildSessionQrConfigKey, pinRequired]
+  );
+
   const issueSignedQrToken = useCallback(
     async (options?: { nextRequirePin?: boolean; rotatePin?: boolean }) => {
       if (!onIssueQrToken) return null;
       const effectiveRequirePin = options?.nextRequirePin !== undefined ? options.nextRequirePin : pinRequired;
-      const configKey = `${courseName || 'General Session'}|${matchedCourseId}|${selectedWeek || 'W1'}|${isOfflineMode ? 'offline' : 'online'}`;
+      const configKey = buildSessionQrConfigKey(effectiveRequirePin);
       const activeGeo = isGeoEnabled && teacherLocation ? teacherLocation : null;
-      const res = await onIssueQrToken({
-        courseName: courseName || 'General Session',
-        courseId: matchedCourseId || undefined,
-        week: selectedWeek || 'W1',
-        requirePin: effectiveRequirePin,
-        rotatePin: Boolean(options?.rotatePin),
-        offline: isOfflineMode,
-        ...(activeGeo ? { geoLat: activeGeo.lat, geoLng: activeGeo.lng, geoRad: 150 } : {}),
-      });
-      if (res?.success && res.qrToken && res.iat && res.exp) {
-        const nextState = {
-          qrToken: res.qrToken,
-          iat: res.iat,
-          exp: res.exp,
-          pinRequired: Boolean(res.pinRequired),
-          pin: res.pin || '',
-          configKey,
-        };
-        signedQrRef.current = nextState;
-        setSignedQrState(nextState);
-        return nextState;
+      pendingConfigIssueRef.current = configKey;
+      try {
+        const res = await onIssueQrToken({
+          courseName: courseName || 'General Session',
+          courseId: matchedCourseId || undefined,
+          week: selectedWeek || 'W1',
+          requirePin: effectiveRequirePin,
+          rotatePin: Boolean(options?.rotatePin),
+          offline: isOfflineMode,
+          ...(activeGeo ? { geoLat: activeGeo.lat, geoLng: activeGeo.lng, geoRad: 150 } : {}),
+        });
+        if (res?.success && res.qrToken && res.iat && res.exp) {
+          const nextState = {
+            qrToken: res.qrToken,
+            iat: res.iat,
+            exp: res.exp,
+            rotateAt: Date.now() + QR_ROTATION_INTERVAL_MS,
+            pinRequired: Boolean(res.pinRequired),
+            pin: res.pin || '',
+            configKey,
+          };
+          lastIssuedConfigKeyRef.current = configKey;
+          signedQrRef.current = nextState;
+          setSignedQrState(nextState);
+          return nextState;
+        }
+        return null;
+      } finally {
+        if (pendingConfigIssueRef.current === configKey) {
+          pendingConfigIssueRef.current = null;
+        }
       }
-      return null;
     },
-    [onIssueQrToken, courseName, matchedCourseId, selectedWeek, pinRequired, isOfflineMode, isGeoEnabled, teacherLocation]
+    [onIssueQrToken, buildSessionQrConfigKey, courseName, matchedCourseId, selectedWeek, pinRequired, isOfflineMode, isGeoEnabled, teacherLocation]
   );
+
+  const issueSignedQrTokenRef = useRef(issueSignedQrToken);
+  issueSignedQrTokenRef.current = issueSignedQrToken;
 
   useEffect(() => {
     if (pinDisplayMode !== 'flash' || !pinVisibleUntil) return;
@@ -834,27 +899,45 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     return () => clearTimeout(timeout);
   }, [pinDisplayMode, pinVisibleUntil]);
 
+  // Issue immediately only when session QR configuration actually changes
   useEffect(() => {
+    if (!onIssueQrToken) return;
+    if (
+      lastIssuedConfigKeyRef.current === sessionQrConfigKey ||
+      pendingConfigIssueRef.current === sessionQrConfigKey
+    ) {
+      return;
+    }
+    void issueSignedQrTokenRef.current();
+  }, [onIssueQrToken, sessionQrConfigKey]);
+
+  // Schedule next rotation cleanly for the full 60s countdown
+  useEffect(() => {
+    if (!onIssueQrToken || !signedQrState) return;
     let cancelled = false;
-    const refreshToken = async () => {
-      const next = await issueSignedQrToken();
-      if (cancelled || !next) return;
-    };
-    void refreshToken();
-    const interval = setInterval(() => {
-      void refreshToken();
-    }, 20000);
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const delayMs = Math.max(500, signedQrState.rotateAt - Date.now());
+    const rotateTimer = setTimeout(async () => {
+      const next = await issueSignedQrTokenRef.current();
+      if (!cancelled && !next) {
+        retryTimer = setTimeout(() => {
+          if (!cancelled) {
+            void issueSignedQrTokenRef.current();
+          }
+        }, 5000);
+      }
+    }, delayMs);
     return () => {
       cancelled = true;
-      clearInterval(interval);
+      clearTimeout(rotateTimer);
+      if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [issueSignedQrToken]);
+  }, [onIssueQrToken, signedQrState]);
 
   useEffect(() => {
     const matchedCourse = courseName
       ? courses.find((c) => c.courseName.trim().toUpperCase() === courseName.trim().toUpperCase())
       : undefined;
-    const currentConfigKey = `${courseName || 'General Session'}|${matchedCourse?.id || ''}|${selectedWeek || 'W1'}|${isOfflineMode ? 'offline' : 'online'}`;
     const configString = `${courseName}-${selectedWeek}-${isOfflineMode}-${isGeoEnabled}-${teacherLocation?.lat}-${teacherLocation?.lng}-${pinRequired}`;
     if (configString !== lastConfigRef.current) {
       setIsQrLoading(true);
@@ -862,7 +945,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     }
 
     const activeSigned =
-      signedQrState && signedQrState.configKey === currentConfigKey ? signedQrState : null;
+      signedQrState && signedQrState.configKey === sessionQrConfigKey ? signedQrState : null;
 
     if (!activeSigned && onIssueQrToken) {
       return;
@@ -891,6 +974,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     teacherLocation,
     isOfflineMode,
     pinRequired,
+    sessionQrConfigKey,
     signedQrState,
     onIssueQrToken,
   ]);
@@ -2054,6 +2138,26 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
               <button onClick={() => setShowNewSessionModal(true)} className="flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 bg-gray-900 text-white rounded-xl border border-gray-800 hover:bg-black transition-all shrink-0 active:scale-90" title="Clear Session"><PlusIcon className="w-5 h-5" /></button>
               <button onClick={() => { setShowManualModal(true); setManualId(''); setManualName(''); setManualError(''); }} className="flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 bg-brand-primary/5 text-brand-primary rounded-xl border-2 border-brand-primary/10 hover:bg-brand-primary/10 transition-all shrink-0 active:scale-90" title="Manual Entry"><PencilSquareIcon className="w-5 h-5" /></button>
               <button onClick={() => setShowSettingsModal(true)} className="flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-xl border-2 border-gray-100 bg-gray-50 text-gray-500 hover:bg-gray-100 transition-all shrink-0 active:scale-90" title="Settings"><AdjustmentsHorizontalIcon className="w-5 h-5" /></button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setShowAdminControlModal(true)}
+                  aria-label="Open Admin Control Center"
+                  title="Admin Control Center"
+                  className={`relative flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-xl border-2 transition-all shrink-0 active:scale-90 ${
+                    adminAttentionCount > 0
+                      ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                      : 'border-gray-100 bg-gray-50 text-gray-600 hover:bg-gray-100'
+                  }`}
+                >
+                  <ShieldCheckIcon className="w-5 h-5" />
+                  {adminAttentionCount > 0 && (
+                    <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-indigo-600 text-white text-[10px] font-black flex items-center justify-center shadow tabular-nums">
+                      {adminAttentionCount}
+                    </span>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowUserNotificationsModal(true)}
@@ -2068,6 +2172,32 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 {unreadUserNotifications.length > 0 && (
                   <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shadow">
                     {unreadUserNotifications.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (isAdmin) {
+                    openAdminInbox();
+                  } else {
+                    setShowSupportModal(true);
+                  }
+                }}
+                aria-label={isAdmin ? 'Open Admin Inbox' : 'Support & Inquiries'}
+                className={`relative flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-xl border-2 transition-all shrink-0 active:scale-90 ${
+                  isAdmin && unreadSupportInquiries.length > 0
+                    ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                    : 'border-gray-100 bg-gray-50 text-gray-500 hover:bg-gray-100'
+                }`}
+                title={isAdmin ? 'Open Admin Inbox' : 'Support & Inquiries'}
+              >
+                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" aria-hidden="true">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z" />
+                </svg>
+                {isAdmin && unreadSupportInquiries.length > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-indigo-600 text-white text-[10px] font-black flex items-center justify-center shadow tabular-nums">
+                    {unreadSupportInquiries.length}
                   </span>
                 )}
               </button>
@@ -2241,566 +2371,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           </div>
        </div>
 
-       {isAdmin && (() => {
-         const nowMs = currentTime.getTime();
-         const ONLINE_THRESHOLD_MS = 90 * 1000;
-         const onlineSessions = adminSessions.filter(
-           s => s.status === 'active' && nowMs - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_THRESHOLD_MS
-         );
-         const unreadNotifications = adminNotifications.filter(n => !n.read);
-         const pendingUsersCount = registeredUsers.filter(
-           u => u.status === 'pending' || u.status === 'approved_pending_pin'
-         ).length;
-
-         return (
-           <div className={`bg-white rounded-3xl shadow-sm border border-gray-100 transition-all ${isAdminControlExpanded ? 'p-4 sm:p-6 space-y-4' : 'px-4 py-3.5 sm:px-6 sm:py-4'}`}>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                 <div className="flex items-center gap-2.5 flex-wrap">
-                    <div className="w-2.5 h-2.5 bg-emerald-500 rounded-full animate-pulse shrink-0"></div>
-                    <h3 className="text-xs font-bold text-gray-700 uppercase tracking-widest">Admin Control Center</h3>
-                    <span className="text-[10px] bg-emerald-50 text-emerald-700 font-bold px-2.5 py-0.5 rounded-full border border-emerald-200">
-                      {onlineSessions.length} Online Now
-                    </span>
-                    {pendingUsersCount > 0 && (
-                      <span className="text-[10px] bg-amber-50 text-amber-700 font-bold px-2.5 py-0.5 rounded-full border border-amber-200">
-                        {pendingUsersCount} Pending Approval
-                      </span>
-                    )}
-                    {unreadNotifications.length > 0 && (
-                      <span className="text-[10px] bg-red-50 text-red-600 font-bold px-2.5 py-0.5 rounded-full border border-red-200 animate-pulse">
-                        {unreadNotifications.length} New Alert{unreadNotifications.length > 1 ? 's' : ''}
-                      </span>
-                    )}
-                 </div>
-
-                 <div className="flex items-center gap-2 flex-wrap justify-between sm:justify-end">
-                   {isAdminControlExpanded && (
-                     <div className="flex bg-gray-100 p-1 rounded-xl shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setAdminPanelTab('activity')}
-                          className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all ${adminPanelTab === 'activity' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
-                        >
-                          Live Activity ({onlineSessions.length})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAdminPanelTab('users')}
-                          className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all ${adminPanelTab === 'users' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
-                        >
-                          Users ({registeredUsers.length})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAdminPanelTab('notifications')}
-                          className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all ${adminPanelTab === 'notifications' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
-                        >
-                          Alerts {unreadNotifications.length > 0 ? `(${unreadNotifications.length})` : ''}
-                        </button>
-                     </div>
-                   )}
-                   <button
-                     type="button"
-                     onClick={toggleAdminControlExpanded}
-                     aria-expanded={isAdminControlExpanded}
-                     aria-label={isAdminControlExpanded ? 'Hide Admin Control Center' : 'Open Admin Control Center'}
-                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[10px] font-bold uppercase tracking-wider border border-gray-200 bg-gray-50 text-gray-600 hover:bg-gray-100 hover:text-gray-900 transition-all active:scale-95 shrink-0 ml-auto sm:ml-0"
-                   >
-                     <span>{isAdminControlExpanded ? 'Hide' : 'Open'}</span>
-                     <ChevronDownIcon className={`w-3.5 h-3.5 transition-transform duration-200 ${isAdminControlExpanded ? 'rotate-180' : ''}`} />
-                   </button>
-                 </div>
-              </div>
-
-              {isAdminControlExpanded && (
-                <>
-              {unreadNotifications.length > 0 && adminPanelTab !== 'notifications' && (() => {
-                const topNotif = unreadNotifications[0];
-                const isActivation = topNotif.type === 'account_activated';
-                const isDeleteReq = topNotif.type === 'delete_request';
-                const isEmailFail = topNotif.type === 'email_delivery_failure';
-                const isOwnership = topNotif.type === 'course_ownership_changed';
-                const isSyncSkip = topNotif.type === 'sheet_sync_skipped';
-                const bannerStyle = isActivation
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : isDeleteReq || isEmailFail
-                    ? 'bg-red-50 border-red-200 text-red-900'
-                    : isOwnership
-                      ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
-                      : 'bg-amber-50 border-amber-200 text-amber-900';
-                const dotColor = isActivation
-                  ? 'bg-emerald-500'
-                  : isDeleteReq || isEmailFail
-                    ? 'bg-red-500'
-                    : isOwnership
-                      ? 'bg-indigo-500'
-                      : 'bg-amber-500';
-                const btnStyle = isActivation
-                  ? 'bg-emerald-600 hover:bg-emerald-700'
-                  : isDeleteReq || isEmailFail
-                    ? 'bg-red-600 hover:bg-red-700'
-                    : isOwnership
-                      ? 'bg-indigo-600 hover:bg-indigo-700'
-                      : 'bg-amber-600 hover:bg-amber-700';
-                const prefix = isActivation
-                  ? 'Account Activated:'
-                  : isDeleteReq
-                    ? 'Deletion Request:'
-                    : isEmailFail
-                      ? 'Email Delivery Failure:'
-                      : isOwnership
-                        ? 'Ownership Change:'
-                        : isSyncSkip
-                          ? 'Sheet Sync Skip:'
-                          : 'New Signup:';
-                return (
-                  <div className={`border rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${bannerStyle}`}>
-                    <div className="flex items-center gap-2 text-xs font-bold min-w-0">
-                      <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`}></span>
-                      <span className="truncate">
-                        {prefix} {topNotif.message || `${topNotif.username} (${topNotif.email})`}
-                        {unreadNotifications.length > 1 ? ` (+${unreadNotifications.length - 1} more)` : ''}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setAdminPanelTab('notifications')}
-                      className={`self-start sm:self-auto shrink-0 text-[10px] font-bold uppercase tracking-wider text-white px-3 py-1.5 rounded-xl transition-all ${btnStyle}`}
-                    >
-                      View Alerts
-                    </button>
-                  </div>
-                );
-              })()}
-
-              {adminPanelTab === 'activity' && (
-                <div className="space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
-                    <span>Showing active and recent logins across all browsers &amp; devices (auto-syncs every 6s)</span>
-                    {adminSessions.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void onClearInactiveSessions?.()}
-                        className="self-start sm:self-auto text-[10px] text-gray-600 bg-gray-100 hover:bg-gray-200 px-3 py-1.5 rounded-lg uppercase tracking-wider transition-all"
-                      >
-                        Clear Signed-Out
-                      </button>
-                    )}
-                  </div>
-                  {adminSessions.length === 0 ? (
-                    <div className="bg-gray-50 rounded-2xl p-4 text-center text-xs font-bold text-gray-400">
-                      No active user sessions recorded yet.
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-64 overflow-y-auto pr-1 custom-scrollbar">
-                      {adminSessions.slice(0, 12).map((session) => {
-                        const lastSeenMs = session.lastActiveTime || session.loginTime || 0;
-                        const isOnline = session.status === 'active' && nowMs - lastSeenMs <= ONLINE_THRESHOLD_MS;
-                        const isIdle = session.status === 'active' && !isOnline;
-                        return (
-                          <div
-                            key={session.id}
-                            className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                              isOnline ? 'bg-emerald-50/40 border-emerald-200' : 'bg-gray-50 border-gray-100'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span
-                                  className={`w-2 h-2 rounded-full shrink-0 ${
-                                    isOnline ? 'bg-emerald-500 animate-pulse' : isIdle ? 'bg-amber-400' : 'bg-gray-300'
-                                  }`}
-                                ></span>
-                                <span className="font-black text-xs text-gray-900 truncate">{session.adminName}</span>
-                                <span
-                                  className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${
-                                    isOnline
-                                      ? 'bg-emerald-100 text-emerald-700'
-                                      : isIdle
-                                        ? 'bg-amber-100 text-amber-700'
-                                        : 'bg-gray-200 text-gray-600'
-                                  }`}
-                                >
-                                  {isOnline ? 'Online' : isIdle ? 'Idle' : 'Signed Out'}
-                                </span>
-                              </div>
-                              <p className="text-[10px] font-bold text-gray-500 truncate mt-1">
-                                {session.device || 'Unknown Device'}{session.currentAction ? ` • ${session.currentAction}` : ''}
-                              </p>
-                              <p className="text-[10px] font-bold text-gray-400 mt-0.5 tabular-nums">
-                                Active: {lastSeenMs ? new Date(lastSeenMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'} • {session.date || '-'}
-                              </p>
-                            </div>
-                            {session.status === 'active' && session.adminName.toLowerCase() !== 'admin' && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void onRevokeSession?.(session.id);
-                                  showToast('success', `Signed out ${session.adminName} session.`);
-                                }}
-                                className="shrink-0 text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
-                              >
-                                Force Exit
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {adminPanelTab === 'users' && (
-                <div className="space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
-                    <span>Admin-only User Directory • Approve pending accounts before sign-in or remove users for safety</span>
-                    <span className="text-[10px] text-gray-400 uppercase">{registeredUsers.length} Registered Account{registeredUsers.length === 1 ? '' : 's'}</span>
-                  </div>
-                  <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
-                    {registeredUsers.map((user) => {
-                      const isBuiltInAdmin = user.role === 'admin' || user.username.toLowerCase() === 'admin';
-                      const isPendingApproval = user.status === 'pending' && !isBuiltInAdmin;
-                      const isAwaitingPin = user.status === 'approved_pending_pin' && !isBuiltInAdmin;
-                      const isUserOnline = adminSessions.some(
-                        s =>
-                          s.adminName.toLowerCase() === user.username.toLowerCase() &&
-                          s.status === 'active' &&
-                          nowMs - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_THRESHOLD_MS
-                      );
-
-                      return (
-                        <div
-                          key={user.id}
-                          className="p-3.5 bg-gray-50 rounded-2xl border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-black text-xs text-gray-900">{user.username}</span>
-                              <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${isBuiltInAdmin ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-200 text-gray-700'}`}>
-                                {isBuiltInAdmin ? 'Admin' : 'Lecturer'}
-                              </span>
-                              <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${
-                                isPendingApproval
-                                  ? 'bg-amber-100 text-amber-700'
-                                  : isAwaitingPin
-                                    ? 'bg-indigo-100 text-indigo-700'
-                                    : 'bg-emerald-100 text-emerald-700'
-                              }`}>
-                                {isPendingApproval ? 'Pending Approval' : isAwaitingPin ? 'Approved · PIN Sent' : 'Active'}
-                              </span>
-                              {isUserOnline && (
-                                <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                                  Online
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] font-bold text-gray-500 truncate mt-1">
-                              {user.email || 'No email provided'}
-                            </p>
-                            <p className="text-[10px] font-bold text-gray-400 mt-0.5">
-                              {user.lastLoginAt
-                                ? `Last login: ${new Date(user.lastLoginAt).toLocaleString()}`
-                                : user.createdAt
-                                  ? `Registered: ${new Date(user.createdAt).toLocaleString()}`
-                                  : 'System Account'}
-                            </p>
-                          </div>
-
-                          {!isBuiltInAdmin ? (
-                            <div className="flex items-center gap-2 flex-wrap shrink-0">
-                              {isPendingApproval && (
-                                <button
-                                  type="button"
-                                  disabled={approvingUserId === user.id}
-                                  onClick={async () => {
-                                    if (!onActivateUser) return;
-                                    setApprovingUserId(user.id);
-                                    try {
-                                      const res = await onActivateUser(user.id);
-                                      if (res && res.success === false) {
-                                        showToast('error', res.error || 'Could not approve user.');
-                                      } else if (res && res.emailSent) {
-                                        showToast('success', `Approved "${user.username}". Activation PIN sent to ${res.email || user.email}.`);
-                                      } else if (res && res.pin) {
-                                        await navigator.clipboard?.writeText(res.pin).catch(() => {});
-                                        showToast('success', `Approved "${user.username}". Email service unavailable — Activation PIN: ${res.pin} (copied).`);
-                                      } else {
-                                        showToast('success', `Approved "${user.username}".`);
-                                      }
-                                    } finally {
-                                      setApprovingUserId(null);
-                                    }
-                                  }}
-                                  className="text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
-                                >
-                                  {approvingUserId === user.id ? 'Approving...' : 'Approve'}
-                                </button>
-                              )}
-                              {isAwaitingPin && (
-                                <button
-                                  type="button"
-                                  disabled={approvingUserId === user.id}
-                                  onClick={async () => {
-                                    if (!onResendActivationEmail) return;
-                                    setApprovingUserId(user.id);
-                                    try {
-                                      const res = await onResendActivationEmail(user);
-                                      if (res.sent) {
-                                        showToast('success', `New Activation PIN emailed to ${res.email || user.email}.`);
-                                      } else if (res.pin) {
-                                        await navigator.clipboard?.writeText(res.pin).catch(() => {});
-                                        showToast('success', `Email service unavailable — New Activation PIN: ${res.pin} (copied).`);
-                                      } else {
-                                        showToast('error', res.error || 'Could not resend Activation PIN.');
-                                      }
-                                    } finally {
-                                      setApprovingUserId(null);
-                                    }
-                                  }}
-                                  className="text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
-                                >
-                                  {approvingUserId === user.id ? 'Sending...' : 'Resend PIN'}
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setResetPasswordModal({
-                                    user,
-                                    newPassword: '',
-                                    activateAccount: (user.status || 'active') !== 'active',
-                                    isSaving: false,
-                                  })
-                                }
-                                className="text-[10px] font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
-                                title={`Reset password for ${user.username}`}
-                              >
-                                Reset Password
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setPendingDeleteAction({ type: 'delete-user', id: user.id, username: user.username, email: user.email })}
-                                className="inline-flex items-center gap-1 text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
-                                title={`Remove user ${user.username}`}
-                              >
-                                <TrashIcon className="w-3.5 h-3.5" />
-                                Remove
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider shrink-0">Protected Admin</span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {adminPanelTab === 'notifications' && (
-                <div className="space-y-4">
-                  <div className="bg-gray-50 p-3.5 rounded-2xl border border-gray-100 space-y-2.5">
-                    <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-                      <div className="flex-1 min-w-0">
-                        <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1">
-                          Admin Notification Email (receives new signup alerts)
-                        </label>
-                        <input
-                          type="email"
-                          value={adminEmailInput}
-                          onChange={(e) => setAdminEmailInput(e.target.value)}
-                          placeholder="admin@university.edu (or uses Google Sheet owner email)"
-                          className="w-full bg-white border border-gray-200 rounded-xl px-3 py-2 text-xs font-bold text-gray-800 outline-none focus:border-brand-primary"
-                        />
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onAdminEmailChange?.(adminEmailInput);
-                            showToast('success', 'Admin notification email saved to cloud.');
-                          }}
-                          className="bg-indigo-600 text-white text-[10px] font-bold uppercase tracking-wider px-4 py-2.5 rounded-xl hover:bg-indigo-700 transition-all"
-                        >
-                          Save Email
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isTestingAdminEmail}
-                          onClick={async () => {
-                            if (!onSendTestAdminEmail) return;
-                            setIsTestingAdminEmail(true);
-                            setAdminEmailTestStatus(null);
-                            try {
-                              onAdminEmailChange?.(adminEmailInput);
-                              const result = await onSendTestAdminEmail(adminEmailInput);
-                              setAdminEmailTestStatus(result);
-                              showToast(result.success ? 'success' : 'error', result.message);
-                            } finally {
-                              setIsTestingAdminEmail(false);
-                            }
-                          }}
-                          className="bg-gray-900 text-white text-[10px] font-bold uppercase tracking-wider px-4 py-2.5 rounded-xl hover:bg-black transition-all disabled:opacity-50"
-                        >
-                          {isTestingAdminEmail ? 'Testing...' : 'Test Email'}
-                        </button>
-                      </div>
-                    </div>
-                    {adminEmailTestStatus && (
-                      <div
-                        className={`text-[11px] font-bold px-3 py-2 rounded-xl border ${
-                          adminEmailTestStatus.success
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                            : 'bg-red-50 text-red-700 border-red-200'
-                        }`}
-                      >
-                        {adminEmailTestStatus.message}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold text-gray-500">
-                      System Alerts ({adminNotifications.length})
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {unreadNotifications.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void onMarkAllNotificationsRead?.()}
-                          className="text-[10px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 rounded-lg uppercase"
-                        >
-                          Mark All Read
-                        </button>
-                      )}
-                      {adminNotifications.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void onClearNotifications?.()}
-                          className="text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 px-2.5 py-1 rounded-lg uppercase"
-                        >
-                          Clear All
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {adminNotifications.length === 0 ? (
-                    <div className="bg-gray-50 rounded-2xl p-4 text-center text-xs font-bold text-gray-400">
-                      No system notifications yet.
-                    </div>
-                  ) : (
-                    <div className="space-y-2 max-h-60 overflow-y-auto pr-1 custom-scrollbar">
-                      {adminNotifications.map((notif) => {
-                        const isActivation = notif.type === 'account_activated';
-                        const isDeleteReq = notif.type === 'delete_request';
-                        const isEmailFail = notif.type === 'email_delivery_failure';
-                        const isOwnership = notif.type === 'course_ownership_changed';
-                        const isSyncSkip = notif.type === 'sheet_sync_skipped';
-                        const typeLabel = isActivation
-                          ? 'Account Activated'
-                          : isDeleteReq
-                            ? 'Deletion Request'
-                            : isEmailFail
-                              ? 'Email Failure'
-                              : isOwnership
-                                ? 'Ownership Change'
-                                : isSyncSkip
-                                  ? 'Sheet Sync Skip'
-                                  : 'New Signup';
-                        const badgeClass = isActivation
-                          ? 'bg-emerald-100 text-emerald-700'
-                          : isDeleteReq || isEmailFail
-                            ? 'bg-red-100 text-red-700'
-                            : isOwnership
-                              ? 'bg-indigo-100 text-indigo-700'
-                              : 'bg-amber-100 text-amber-700';
-                        const rowUnreadClass = isActivation
-                          ? 'bg-emerald-50/60 border-emerald-200'
-                          : isDeleteReq || isEmailFail
-                            ? 'bg-red-50/60 border-red-200'
-                            : isOwnership
-                              ? 'bg-indigo-50/60 border-indigo-200'
-                              : 'bg-amber-50/60 border-amber-200';
-                        const dotClass = isActivation
-                          ? 'bg-emerald-500'
-                          : isDeleteReq || isEmailFail
-                            ? 'bg-red-500'
-                            : isOwnership
-                              ? 'bg-indigo-500'
-                              : 'bg-amber-500';
-                        const deliveryLabel = isEmailFail
-                          ? 'Delivery Failed'
-                          : isOwnership
-                            ? 'Course / Sheet Ownership'
-                            : isSyncSkip
-                              ? 'Google Sheet Sync Skipped'
-                              : notif.emailSent
-                                ? isActivation
-                                  ? 'Confirmation Email Sent'
-                                  : 'Notification Email Sent'
-                                : notif.type === 'user_signup'
-                                  ? 'Awaiting Admin Approval'
-                                  : 'In-System Alert';
-                        const deliveryClass = isEmailFail
-                          ? 'text-red-700'
-                          : isOwnership
-                            ? 'text-indigo-700'
-                            : isSyncSkip
-                              ? 'text-amber-700'
-                              : notif.emailSent || isActivation
-                                ? 'text-emerald-700'
-                                : 'text-amber-700';
-                        return (
-                          <div
-                            key={notif.id}
-                            className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                              notif.read ? 'bg-gray-50 border-gray-100' : rowUnreadClass
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                {!notif.read && <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`}></span>}
-                                <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-md ${badgeClass}`}>
-                                  {typeLabel}
-                                </span>
-                                <span className="font-bold text-xs text-gray-900">{notif.message}</span>
-                              </div>
-                              <div className="flex items-center gap-2 mt-1 flex-wrap text-[10px] font-bold">
-                                <span className={deliveryClass}>
-                                  {deliveryLabel}
-                                </span>
-                                <span className="text-gray-300" aria-hidden="true">·</span>
-                                <span className="text-gray-400 tabular-nums">
-                                  {new Date(notif.createdAt).toLocaleString()}
-                                </span>
-                              </div>
-                            </div>
-                            {!notif.read && (
-                              <button
-                                type="button"
-                                onClick={() => void onMarkNotificationRead?.(notif.id)}
-                                className="self-start sm:self-auto shrink-0 text-[10px] font-bold text-gray-600 bg-white border border-gray-200 hover:bg-gray-100 px-2.5 py-1 rounded-lg uppercase"
-                              >
-                                Mark Read
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-                </>
-              )}
-           </div>
-         );
-       })()}
-
-      {/* Subjects / Courses Panel */}
+       {/* Subjects / Courses Panel */}
       <section className="bg-white p-4 sm:p-5 rounded-3xl shadow-sm border border-gray-100 space-y-4">
         {(() => {
           const activeUsers = registeredUsers.filter((u) => u.status === 'active');
@@ -3118,7 +2689,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 <canvas ref={canvasRef} className="max-w-full max-h-full rounded-2xl" />
                 <div className="absolute top-2 right-2 flex items-center gap-1.5 bg-green-500 text-white px-3 py-1 rounded-full text-[9px] font-bold animate-pulse tabular-nums">
                   <div className="w-1.5 h-1.5 bg-white rounded-full"></div>
-                  LIVE · {signedQrState ? `${Math.max(0, Math.ceil((signedQrState.exp - currentTime.getTime()) / 1000))}s` : '60s'}
+                  LIVE · {signedQrState ? `${Math.max(0, Math.ceil((signedQrState.rotateAt - currentTime.getTime()) / 1000))}s` : '15s'}
                 </div>
             </div>
 
@@ -3131,7 +2702,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   <div className="min-w-0">
                     <p className="text-[11px] font-bold text-gray-900 leading-tight">Anti-Proxy Guard</p>
                     <p className="text-[10px] font-semibold text-gray-500 truncate tabular-nums">
-                      20s QR rotation · 60s scan window {signedQrState ? '· active' : '· connecting...'}
+                      15s QR rotation · 60s scan window {signedQrState ? '· active' : '· connecting...'}
                     </p>
                   </div>
                 </div>
@@ -3874,6 +3445,36 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                             </div>
                         </div>
                     </div>
+                    <div className="space-y-4">
+                      <h3 className="text-[10px] font-bold text-gray-400 uppercase tracking-[0.2em] ml-1">Support &amp; Inquiries</h3>
+                      <div className="bg-indigo-50/50 p-4 sm:p-5 rounded-3xl border border-indigo-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <span className="text-xs font-bold text-gray-900 block">
+                            {isAdmin ? 'Admin Support Inbox' : 'Message the Administrator'}
+                          </span>
+                          <span className="text-[11px] font-medium text-gray-600 block">
+                            {isAdmin
+                              ? `${openSupportInquiriesCount} open inquiry (${unreadSupportInquiries.length} unread) waiting in your Admin Support Inbox.`
+                              : 'Send feedback, attendance questions, or technical inquiries directly to the Admin Inbox instead of sending an email.'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSettingsModal(false);
+                            if (isAdmin) {
+                              openAdminInbox();
+                            } else {
+                              setShowSupportModal(true);
+                            }
+                          }}
+                          className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all active:scale-95 whitespace-nowrap shrink-0"
+                        >
+                          {isAdmin ? 'Open Admin Inbox' : 'Open Support & Inquiries'}
+                        </button>
+                      </div>
+                    </div>
+
                     {onRequestAccountDeletion && (
                       <div className="space-y-4">
                         <h3 className="text-[10px] font-bold text-gray-400 uppercase tracking-[0.2em] ml-1">Account Deletion</h3>
@@ -5417,27 +5018,36 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
               <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
                 {userNotifications.map((notif) => {
                   const isRemoved = notif.type === 'co_lecturer_removed';
+                  const isSupportReply = notif.type === 'support_reply';
                   const isCourse = notif.type === 'course_assigned' || notif.type === 'co_lecturer_added';
                   const unreadBox = isRemoved
                     ? 'bg-amber-50/70 border-amber-200'
-                    : isCourse
-                      ? 'bg-indigo-50/70 border-indigo-200'
-                      : 'bg-emerald-50/70 border-emerald-200';
+                    : isSupportReply
+                      ? 'bg-sky-50/70 border-sky-200'
+                      : isCourse
+                        ? 'bg-indigo-50/70 border-indigo-200'
+                        : 'bg-emerald-50/70 border-emerald-200';
                   const dotClass = isRemoved
                     ? 'bg-amber-500'
-                    : isCourse
-                      ? 'bg-indigo-500'
-                      : 'bg-emerald-500';
+                    : isSupportReply
+                      ? 'bg-sky-500'
+                      : isCourse
+                        ? 'bg-indigo-500'
+                        : 'bg-emerald-500';
                   const badgeClass = isRemoved
                     ? 'text-amber-700 bg-amber-100'
-                    : isCourse
-                      ? 'text-indigo-700 bg-indigo-100'
-                      : 'text-emerald-700 bg-emerald-100';
+                    : isSupportReply
+                      ? 'text-sky-700 bg-sky-100'
+                      : isCourse
+                        ? 'text-indigo-700 bg-indigo-100'
+                        : 'text-emerald-700 bg-emerald-100';
                   const readBtnClass = isRemoved
                     ? 'text-amber-700 border-amber-200 hover:bg-amber-50'
-                    : isCourse
-                      ? 'text-indigo-700 border-indigo-200 hover:bg-indigo-50'
-                      : 'text-emerald-700 border-emerald-200 hover:bg-emerald-50';
+                    : isSupportReply
+                      ? 'text-sky-700 border-sky-200 hover:bg-sky-50'
+                      : isCourse
+                        ? 'text-indigo-700 border-indigo-200 hover:bg-indigo-50'
+                        : 'text-emerald-700 border-emerald-200 hover:bg-emerald-50';
                   return (
                     <div
                       key={notif.id}
@@ -5484,6 +5094,849 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           </div>
         </div>
       )}
+
+      {showAdminControlModal && isAdmin && (() => {
+        const nowMs = currentTime.getTime();
+        const ONLINE_THRESHOLD_MS = 90 * 1000;
+        const onlineSessions = adminSessions.filter(
+          s => s.status === 'active' && nowMs - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_THRESHOLD_MS
+        );
+        const unreadNotifications = unreadAdminNotifications;
+
+        return (
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-md z-[115] flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-300"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-control-modal-title"
+          >
+            <div className="bg-white w-full max-w-4xl rounded-3xl sm:rounded-[2.5rem] shadow-2xl max-h-[92vh] overflow-hidden flex flex-col">
+              <div className="p-5 sm:p-7 border-b border-gray-100 bg-gray-50/60 space-y-4 shrink-0">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+                    <div className="w-10 h-10 bg-indigo-600 text-white rounded-xl flex items-center justify-center shadow-lg shrink-0">
+                      <ShieldCheckIcon className="w-6 h-6" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 id="admin-control-modal-title" className="text-lg sm:text-2xl font-bold text-gray-900 tracking-tight">
+                          Admin Control Center
+                        </h2>
+                        <span className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse shrink-0"></span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                        <span className="text-[10px] bg-emerald-50 text-emerald-700 font-bold px-2 py-0.5 rounded-full border border-emerald-200">
+                          {onlineSessions.length} Online Now
+                        </span>
+                        {pendingUsersCount > 0 && (
+                          <span className="text-[10px] bg-amber-50 text-amber-700 font-bold px-2 py-0.5 rounded-full border border-amber-200">
+                            {pendingUsersCount} Pending Approval
+                          </span>
+                        )}
+                        {unreadNotifications.length > 0 && (
+                          <span className="text-[10px] bg-red-50 text-red-600 font-bold px-2 py-0.5 rounded-full border border-red-200">
+                            {unreadNotifications.length} New Alert{unreadNotifications.length > 1 ? 's' : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminControlModal(false)}
+                    aria-label="Close Admin Control Center"
+                    className="w-10 h-10 bg-white border border-gray-200 text-gray-400 hover:text-gray-900 transition-all rounded-full flex items-center justify-center active:scale-90 shrink-0"
+                  >
+                    <XCircleIcon className="w-6 h-6" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap bg-gray-100 p-1 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setAdminPanelTab('activity')}
+                    className={`flex-1 sm:flex-initial px-3.5 py-2 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all ${adminPanelTab === 'activity' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
+                  >
+                    Live Activity ({onlineSessions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdminPanelTab('users')}
+                    className={`flex-1 sm:flex-initial px-3.5 py-2 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all ${adminPanelTab === 'users' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
+                  >
+                    Users ({registeredUsers.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdminPanelTab('notifications')}
+                    className={`flex-1 sm:flex-initial px-3.5 py-2 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all ${adminPanelTab === 'notifications' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
+                  >
+                    Alerts {unreadNotifications.length > 0 ? `(${unreadNotifications.length})` : ''}
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-5 sm:p-7 space-y-4 overflow-y-auto custom-scrollbar flex-1">
+                {unreadNotifications.length > 0 && adminPanelTab !== 'notifications' && (() => {
+                  const topNotif = unreadNotifications[0];
+                  const isActivation = topNotif.type === 'account_activated';
+                  const isDeleteReq = topNotif.type === 'delete_request';
+                  const isEmailFail = topNotif.type === 'email_delivery_failure';
+                  const isOwnership = topNotif.type === 'course_ownership_changed';
+                  const isSyncSkip = topNotif.type === 'sheet_sync_skipped';
+                  const bannerStyle = isActivation
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : isDeleteReq || isEmailFail
+                      ? 'bg-red-50 border-red-200 text-red-900'
+                      : isOwnership
+                        ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                        : 'bg-amber-50 border-amber-200 text-amber-900';
+                  const dotColor = isActivation
+                    ? 'bg-emerald-500'
+                    : isDeleteReq || isEmailFail
+                      ? 'bg-red-500'
+                      : isOwnership
+                        ? 'bg-indigo-500'
+                        : 'bg-amber-500';
+                  const btnStyle = isActivation
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : isDeleteReq || isEmailFail
+                      ? 'bg-red-600 hover:bg-red-700'
+                      : isOwnership
+                        ? 'bg-indigo-600 hover:bg-indigo-700'
+                        : 'bg-amber-600 hover:bg-amber-700';
+                  const prefix = isActivation
+                    ? 'Account Activated:'
+                    : isDeleteReq
+                      ? 'Deletion Request:'
+                      : isEmailFail
+                        ? 'Email Delivery Failure:'
+                        : isOwnership
+                          ? 'Ownership Change:'
+                          : isSyncSkip
+                            ? 'Sheet Sync Skip:'
+                            : 'New Signup:';
+                  return (
+                    <div className={`border rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${bannerStyle}`}>
+                      <div className="flex items-center gap-2 text-xs font-bold min-w-0">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`}></span>
+                        <span className="truncate">
+                          {prefix} {topNotif.message || `${topNotif.username} (${topNotif.email})`}
+                          {unreadNotifications.length > 1 ? ` (+${unreadNotifications.length - 1} more)` : ''}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAdminPanelTab('notifications')}
+                        className={`self-start sm:self-auto shrink-0 text-[10px] font-bold uppercase tracking-wider text-white px-3 py-1.5 rounded-xl transition-all ${btnStyle}`}
+                      >
+                        View Alerts
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {adminPanelTab === 'activity' && (
+                  <div className="space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
+                      <span>Showing active and recent logins across all browsers &amp; devices (auto-syncs every 6s)</span>
+                      {adminSessions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void onClearInactiveSessions?.()}
+                          className="self-start sm:self-auto text-[10px] text-gray-600 bg-gray-100 hover:bg-gray-200 px-3 py-1.5 rounded-lg uppercase tracking-wider transition-all"
+                        >
+                          Clear Signed-Out
+                        </button>
+                      )}
+                    </div>
+                    {adminSessions.length === 0 ? (
+                      <div className="bg-gray-50 rounded-2xl p-4 text-center text-xs font-bold text-gray-400">
+                        No active user sessions recorded yet.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {adminSessions.slice(0, 12).map((session) => {
+                          const lastSeenMs = session.lastActiveTime || session.loginTime || 0;
+                          const isOnline = session.status === 'active' && nowMs - lastSeenMs <= ONLINE_THRESHOLD_MS;
+                          const isIdle = session.status === 'active' && !isOnline;
+                          return (
+                            <div
+                              key={session.id}
+                              className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                                isOnline ? 'bg-emerald-50/40 border-emerald-200' : 'bg-gray-50 border-gray-100'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span
+                                    className={`w-2 h-2 rounded-full shrink-0 ${
+                                      isOnline ? 'bg-emerald-500 animate-pulse' : isIdle ? 'bg-amber-400' : 'bg-gray-300'
+                                    }`}
+                                  ></span>
+                                  <span className="font-black text-xs text-gray-900 truncate">{session.adminName}</span>
+                                  <span
+                                    className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                                      isOnline
+                                        ? 'bg-emerald-100 text-emerald-700'
+                                        : isIdle
+                                          ? 'bg-amber-100 text-amber-700'
+                                          : 'bg-gray-200 text-gray-600'
+                                    }`}
+                                  >
+                                    {isOnline ? 'Online' : isIdle ? 'Idle' : 'Signed Out'}
+                                  </span>
+                                </div>
+                                <p className="text-[10px] font-bold text-gray-500 truncate mt-1">
+                                  {session.device || 'Unknown Device'}{session.currentAction ? ` • ${session.currentAction}` : ''}
+                                </p>
+                                <p className="text-[10px] font-bold text-gray-400 mt-0.5 tabular-nums">
+                                  Active: {lastSeenMs ? new Date(lastSeenMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'} • {session.date || '-'}
+                                </p>
+                              </div>
+                              {session.status === 'active' && session.adminName.toLowerCase() !== 'admin' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void onRevokeSession?.(session.id);
+                                    showToast('success', `Signed out ${session.adminName} session.`);
+                                  }}
+                                  className="shrink-0 text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
+                                >
+                                  Force Exit
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {adminPanelTab === 'users' && (
+                  <div className="space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
+                      <span>Admin-only User Directory • Approve pending accounts before sign-in or remove users for safety</span>
+                      <span className="text-[10px] text-gray-400 uppercase">{registeredUsers.length} Registered Account{registeredUsers.length === 1 ? '' : 's'}</span>
+                    </div>
+                    <div className="space-y-2.5">
+                      {registeredUsers.map((user) => {
+                        const isBuiltInAdmin = user.role === 'admin' || user.username.toLowerCase() === 'admin';
+                        const isPendingApproval = user.status === 'pending' && !isBuiltInAdmin;
+                        const isAwaitingPin = user.status === 'approved_pending_pin' && !isBuiltInAdmin;
+                        const isUserOnline = adminSessions.some(
+                          s =>
+                            s.adminName.toLowerCase() === user.username.toLowerCase() &&
+                            s.status === 'active' &&
+                            nowMs - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_THRESHOLD_MS
+                        );
+
+                        return (
+                          <div
+                            key={user.id}
+                            className="p-3.5 bg-gray-50 rounded-2xl border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-black text-xs text-gray-900">{user.username}</span>
+                                <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${isBuiltInAdmin ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-200 text-gray-700'}`}>
+                                  {isBuiltInAdmin ? 'Admin' : 'Lecturer'}
+                                </span>
+                                <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                                  isPendingApproval
+                                    ? 'bg-amber-100 text-amber-700'
+                                    : isAwaitingPin
+                                      ? 'bg-indigo-100 text-indigo-700'
+                                      : 'bg-emerald-100 text-emerald-700'
+                                }`}>
+                                  {isPendingApproval ? 'Pending Approval' : isAwaitingPin ? 'Approved · PIN Sent' : 'Active'}
+                                </span>
+                                {isUserOnline && (
+                                  <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                                    Online
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] font-bold text-gray-500 truncate mt-1">
+                                {user.email || 'No email provided'}
+                              </p>
+                              <p className="text-[10px] font-bold text-gray-400 mt-0.5">
+                                {user.lastLoginAt
+                                  ? `Last login: ${new Date(user.lastLoginAt).toLocaleString()}`
+                                  : user.createdAt
+                                    ? `Registered: ${new Date(user.createdAt).toLocaleString()}`
+                                    : 'System Account'}
+                              </p>
+                            </div>
+
+                            {!isBuiltInAdmin ? (
+                              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                                {isPendingApproval && (
+                                  <button
+                                    type="button"
+                                    disabled={approvingUserId === user.id}
+                                    onClick={async () => {
+                                      if (!onActivateUser) return;
+                                      setApprovingUserId(user.id);
+                                      try {
+                                        const res = await onActivateUser(user.id);
+                                        if (res && res.success === false) {
+                                          showToast('error', res.error || 'Could not approve user.');
+                                        } else if (res && res.emailSent) {
+                                          showToast('success', `Approved "${user.username}". Activation PIN sent to ${res.email || user.email}.`);
+                                        } else if (res && res.pin) {
+                                          await navigator.clipboard?.writeText(res.pin).catch(() => {});
+                                          showToast('success', `Approved "${user.username}". Email service unavailable — Activation PIN: ${res.pin} (copied).`);
+                                        } else {
+                                          showToast('success', `Approved "${user.username}".`);
+                                        }
+                                      } finally {
+                                        setApprovingUserId(null);
+                                      }
+                                    }}
+                                    className="text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
+                                  >
+                                    {approvingUserId === user.id ? 'Approving...' : 'Approve'}
+                                  </button>
+                                )}
+                                {isAwaitingPin && (
+                                  <button
+                                    type="button"
+                                    disabled={approvingUserId === user.id}
+                                    onClick={async () => {
+                                      if (!onResendActivationEmail) return;
+                                      setApprovingUserId(user.id);
+                                      try {
+                                        const res = await onResendActivationEmail(user);
+                                        if (res.sent) {
+                                          showToast('success', `New Activation PIN emailed to ${res.email || user.email}.`);
+                                        } else if (res.pin) {
+                                          await navigator.clipboard?.writeText(res.pin).catch(() => {});
+                                          showToast('success', `Email service unavailable — New Activation PIN: ${res.pin} (copied).`);
+                                        } else {
+                                          showToast('error', res.error || 'Could not resend Activation PIN.');
+                                        }
+                                      } finally {
+                                        setApprovingUserId(null);
+                                      }
+                                    }}
+                                    className="text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
+                                  >
+                                    {approvingUserId === user.id ? 'Sending...' : 'Resend PIN'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setResetPasswordModal({
+                                      user,
+                                      newPassword: '',
+                                      activateAccount: (user.status || 'active') !== 'active',
+                                      isSaving: false,
+                                    })
+                                  }
+                                  className="text-[10px] font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
+                                  title={`Reset password for ${user.username}`}
+                                >
+                                  Reset Password
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingDeleteAction({ type: 'delete-user', id: user.id, username: user.username, email: user.email })}
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
+                                  title={`Remove user ${user.username}`}
+                                >
+                                  <TrashIcon className="w-3.5 h-3.5" />
+                                  Remove
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider shrink-0">Protected Admin</span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {adminPanelTab === 'notifications' && (
+                  <div className="space-y-4">
+                    <div className="bg-gray-50 p-3.5 rounded-2xl border border-gray-100 space-y-2.5">
+                      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                        <div className="flex-1 min-w-0">
+                          <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1">
+                            Admin Notification Email (receives new signup alerts)
+                          </label>
+                          <input
+                            type="email"
+                            value={adminEmailInput}
+                            onChange={(e) => setAdminEmailInput(e.target.value)}
+                            placeholder="admin@university.edu (or uses Google Sheet owner email)"
+                            className="w-full bg-white border border-gray-200 rounded-xl px-3 py-2 text-xs font-bold text-gray-800 outline-none focus:border-brand-primary"
+                          />
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onAdminEmailChange?.(adminEmailInput);
+                              showToast('success', 'Admin notification email saved to cloud.');
+                            }}
+                            className="bg-indigo-600 text-white text-[10px] font-bold uppercase tracking-wider px-4 py-2.5 rounded-xl hover:bg-indigo-700 transition-all"
+                          >
+                            Save Email
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isTestingAdminEmail}
+                            onClick={async () => {
+                              if (!onSendTestAdminEmail) return;
+                              setIsTestingAdminEmail(true);
+                              setAdminEmailTestStatus(null);
+                              try {
+                                onAdminEmailChange?.(adminEmailInput);
+                                const result = await onSendTestAdminEmail(adminEmailInput);
+                                setAdminEmailTestStatus(result);
+                                showToast(result.success ? 'success' : 'error', result.message);
+                              } finally {
+                                setIsTestingAdminEmail(false);
+                              }
+                            }}
+                            className="bg-gray-900 text-white text-[10px] font-bold uppercase tracking-wider px-4 py-2.5 rounded-xl hover:bg-black transition-all disabled:opacity-50"
+                          >
+                            {isTestingAdminEmail ? 'Testing...' : 'Test Email'}
+                          </button>
+                        </div>
+                      </div>
+                      {adminEmailTestStatus && (
+                        <div
+                          className={`text-[11px] font-bold px-3 py-2 rounded-xl border ${
+                            adminEmailTestStatus.success
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-red-50 text-red-700 border-red-200'
+                          }`}
+                        >
+                          {adminEmailTestStatus.message}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-gray-500">
+                        System Alerts ({adminNotifications.length})
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {unreadNotifications.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void onMarkAllNotificationsRead?.()}
+                            className="text-[10px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 rounded-lg uppercase"
+                          >
+                            Mark All Read
+                          </button>
+                        )}
+                        {adminNotifications.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void onClearNotifications?.()}
+                            className="text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 px-2.5 py-1 rounded-lg uppercase"
+                          >
+                            Clear All
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {adminNotifications.length === 0 ? (
+                      <div className="bg-gray-50 rounded-2xl p-4 text-center text-xs font-bold text-gray-400">
+                        No system notifications yet.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {adminNotifications.map((notif) => {
+                          const isActivation = notif.type === 'account_activated';
+                          const isDeleteReq = notif.type === 'delete_request';
+                          const isEmailFail = notif.type === 'email_delivery_failure';
+                          const isOwnership = notif.type === 'course_ownership_changed';
+                          const isSyncSkip = notif.type === 'sheet_sync_skipped';
+                          const typeLabel = isActivation
+                            ? 'Account Activated'
+                            : isDeleteReq
+                              ? 'Deletion Request'
+                              : isEmailFail
+                                ? 'Email Failure'
+                                : isOwnership
+                                  ? 'Ownership Change'
+                                  : isSyncSkip
+                                    ? 'Sheet Sync Skip'
+                                    : 'New Signup';
+                          const badgeClass = isActivation
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : isDeleteReq || isEmailFail
+                              ? 'bg-red-100 text-red-700'
+                              : isOwnership
+                                ? 'bg-indigo-100 text-indigo-700'
+                                : 'bg-amber-100 text-amber-700';
+                          const rowUnreadClass = isActivation
+                            ? 'bg-emerald-50/60 border-emerald-200'
+                            : isDeleteReq || isEmailFail
+                              ? 'bg-red-50/60 border-red-200'
+                              : isOwnership
+                                ? 'bg-indigo-50/60 border-indigo-200'
+                                : 'bg-amber-50/60 border-amber-200';
+                          const dotClass = isActivation
+                            ? 'bg-emerald-500'
+                            : isDeleteReq || isEmailFail
+                              ? 'bg-red-500'
+                              : isOwnership
+                                ? 'bg-indigo-500'
+                                : 'bg-amber-500';
+                          const deliveryLabel = isEmailFail
+                            ? 'Delivery Failed'
+                            : isOwnership
+                              ? 'Course / Sheet Ownership'
+                              : isSyncSkip
+                                ? 'Google Sheet Sync Skipped'
+                                : notif.emailSent
+                                  ? isActivation
+                                    ? 'Confirmation Email Sent'
+                                    : 'Notification Email Sent'
+                                  : notif.type === 'user_signup'
+                                    ? 'Awaiting Admin Approval'
+                                    : 'In-System Alert';
+                          const deliveryClass = isEmailFail
+                            ? 'text-red-700'
+                            : isOwnership
+                              ? 'text-indigo-700'
+                              : isSyncSkip
+                                ? 'text-amber-700'
+                                : notif.emailSent || isActivation
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700';
+                          return (
+                            <div
+                              key={notif.id}
+                              className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                                notif.read ? 'bg-gray-50 border-gray-100' : rowUnreadClass
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  {!notif.read && <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`}></span>}
+                                  <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-md ${badgeClass}`}>
+                                    {typeLabel}
+                                  </span>
+                                  <span className="font-bold text-xs text-gray-900">{notif.message}</span>
+                                </div>
+                                <div className="flex items-center gap-2 mt-1 flex-wrap text-[10px] font-bold">
+                                  <span className={deliveryClass}>
+                                    {deliveryLabel}
+                                  </span>
+                                  <span className="text-gray-300" aria-hidden="true">·</span>
+                                  <span className="text-gray-400 tabular-nums">
+                                    {new Date(notif.createdAt).toLocaleString()}
+                                  </span>
+                                </div>
+                              </div>
+                              {!notif.read && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onMarkNotificationRead?.(notif.id)}
+                                  className="self-start sm:self-auto shrink-0 text-[10px] font-bold text-gray-600 bg-white border border-gray-200 hover:bg-gray-100 px-2.5 py-1 rounded-lg uppercase"
+                                >
+                                  Mark Read
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {showAdminInboxModal && isAdmin && (() => {
+        const CATEGORY_LABELS: Record<SupportInquiryCategory, string> = {
+          general: 'General Inquiry',
+          qr_attendance: 'QR / Attendance',
+          account_help: 'Account Help',
+          technical: 'Technical Issue',
+          feedback: 'Comment / Feedback',
+        };
+        const filteredInquiries = supportInquiries.filter((item) => {
+          if (supportInboxFilter === 'unread') return !item.read;
+          if (supportInboxFilter === 'open') return item.status === 'open';
+          if (supportInboxFilter === 'resolved') return item.status === 'resolved';
+          return true;
+        });
+        const resolvedCount = supportInquiries.filter((i) => i.status === 'resolved').length;
+
+        return (
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-md z-[116] flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-300"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-inbox-modal-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowAdminInboxModal(false);
+            }}
+          >
+            <div className="bg-white w-full max-w-4xl rounded-3xl sm:rounded-[2.5rem] shadow-2xl max-h-[92vh] overflow-hidden flex flex-col">
+              <div className="p-5 sm:p-7 border-b border-gray-100 bg-gray-50/60 space-y-4 shrink-0">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+                    <div className="w-10 h-10 bg-indigo-600 text-white rounded-xl flex items-center justify-center shadow-lg shrink-0">
+                      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" aria-hidden="true">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z" />
+                      </svg>
+                    </div>
+                    <div className="min-w-0">
+                      <h2 id="admin-inbox-modal-title" className="text-lg sm:text-2xl font-bold text-gray-900 tracking-tight">
+                        Admin Support Inbox
+                      </h2>
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                        <span className="text-[10px] bg-gray-100 text-gray-700 font-bold px-2 py-0.5 rounded-full border border-gray-200">
+                          {supportInquiries.length} Total
+                        </span>
+                        {unreadSupportInquiries.length > 0 && (
+                          <span className="text-[10px] bg-indigo-50 text-indigo-700 font-bold px-2 py-0.5 rounded-full border border-indigo-200">
+                            {unreadSupportInquiries.length} Unread
+                          </span>
+                        )}
+                        {openSupportInquiriesCount > 0 && (
+                          <span className="text-[10px] bg-amber-50 text-amber-700 font-bold px-2 py-0.5 rounded-full border border-amber-200">
+                            {openSupportInquiriesCount} Open
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminInboxModal(false)}
+                    aria-label="Close Admin Support Inbox"
+                    className="w-10 h-10 bg-white border border-gray-200 text-gray-400 hover:text-gray-900 transition-all rounded-full flex items-center justify-center active:scale-90 shrink-0"
+                  >
+                    <XCircleIcon className="w-6 h-6" />
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {([
+                      { key: 'all', label: `All (${supportInquiries.length})` },
+                      { key: 'unread', label: `Unread (${unreadSupportInquiries.length})` },
+                      { key: 'open', label: `Open (${openSupportInquiriesCount})` },
+                      { key: 'resolved', label: `Resolved (${resolvedCount})` },
+                    ] as const).map((tab) => (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setSupportInboxFilter(tab.key)}
+                        className={`px-3 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-all ${
+                          supportInboxFilter === tab.key
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  {resolvedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void onClearResolvedSupportInquiries?.()}
+                      className="self-start sm:self-auto text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-3 py-1.5 rounded-lg uppercase tracking-wider transition-all"
+                    >
+                      Clear Resolved
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-5 sm:p-7 space-y-3 overflow-y-auto custom-scrollbar flex-1">
+                {filteredInquiries.length === 0 ? (
+                  <div className="bg-gray-50 rounded-2xl p-6 text-center text-xs font-bold text-gray-400">
+                    {supportInquiries.length === 0
+                      ? 'No support comments or inquiries in the Admin Inbox yet.'
+                      : `No ${supportInboxFilter} inquiries found.`}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredInquiries.map((inq) => {
+                      const draftValue = replyDrafts[inq.id] ?? '';
+                      const isSendingReply = replyingInquiryId === inq.id;
+                      return (
+                        <div
+                          key={inq.id}
+                          className={`p-4 rounded-2xl border space-y-3 transition-all ${
+                            !inq.read
+                              ? 'bg-indigo-50/60 border-indigo-200'
+                              : inq.status === 'resolved'
+                                ? 'bg-gray-50 border-gray-200/80'
+                                : 'bg-white border-gray-200'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                {!inq.read && <span className="w-2 h-2 rounded-full bg-indigo-600 shrink-0"></span>}
+                                <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-md">
+                                  {inq.referenceCode}
+                                </span>
+                                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-gray-100 text-gray-700">
+                                  {CATEGORY_LABELS[inq.category] || 'General'}
+                                </span>
+                                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                                  {inq.senderRole}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                                    inq.status === 'resolved'
+                                      ? 'bg-emerald-100 text-emerald-700'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
+                                >
+                                  {inq.status}
+                                </span>
+                              </div>
+                              <h4 className="text-xs sm:text-sm font-bold text-gray-900">{inq.subject}</h4>
+                              <p className="text-[11px] font-semibold text-gray-600">
+                                From <span className="text-gray-900 font-bold">{inq.senderName}</span>
+                                {inq.senderUsername ? ` (@${inq.senderUsername})` : ''}
+                                {inq.senderContact ? ` · Contact: ${inq.senderContact}` : ''}
+                                {' · '}
+                                <span className="text-gray-400 tabular-nums">
+                                  {new Date(inq.createdAt).toLocaleString()}
+                                </span>
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                              {!inq.read && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onUpdateSupportInquiry?.(inq.id, { read: true })}
+                                  className="text-[10px] font-bold text-indigo-700 bg-white border border-indigo-200 hover:bg-indigo-50 px-2.5 py-1 rounded-lg uppercase"
+                                >
+                                  Mark Read
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onUpdateSupportInquiry?.(inq.id, {
+                                    read: true,
+                                    status: inq.status === 'resolved' ? 'open' : 'resolved',
+                                  })
+                                }
+                                className="text-[10px] font-bold text-gray-700 bg-white border border-gray-200 hover:bg-gray-100 px-2.5 py-1 rounded-lg uppercase"
+                              >
+                                {inq.status === 'resolved' ? 'Reopen' : 'Mark Resolved'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void onDeleteSupportInquiry?.(inq.id)}
+                                className="text-[10px] font-bold text-red-600 bg-white border border-red-200 hover:bg-red-50 px-2.5 py-1 rounded-lg uppercase"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+
+                          <p className="text-xs font-medium text-gray-800 bg-white/90 border border-gray-100 rounded-xl p-3 whitespace-pre-wrap leading-relaxed">
+                            {inq.message}
+                          </p>
+
+                          {inq.adminReply && (
+                            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 space-y-1">
+                              <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-emerald-800 uppercase tracking-wider">
+                                <span>Admin Reply {inq.repliedBy ? `by ${inq.repliedBy}` : ''}</span>
+                                {inq.repliedAt && (
+                                  <span className="tabular-nums opacity-75">
+                                    {new Date(inq.repliedAt).toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs font-semibold text-emerald-950 whitespace-pre-wrap">
+                                {inq.adminReply}
+                              </p>
+                            </div>
+                          )}
+
+                          {onUpdateSupportInquiry && (
+                            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                              <input
+                                type="text"
+                                value={draftValue}
+                                onChange={(e) =>
+                                  setReplyDrafts((prev) => ({ ...prev, [inq.id]: e.target.value }))
+                                }
+                                placeholder={
+                                  inq.senderUserId
+                                    ? 'Write an admin reply (notifies user in System Notifications)...'
+                                    : 'Add admin resolution note / reply...'
+                                }
+                                maxLength={1500}
+                                className="flex-1 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-800 outline-none focus:border-indigo-500"
+                              />
+                              <button
+                                type="button"
+                                disabled={isSendingReply || !draftValue.trim()}
+                                onClick={async () => {
+                                  const replyText = draftValue.trim();
+                                  if (!replyText) return;
+                                  setReplyingInquiryId(inq.id);
+                                  try {
+                                    const res = await onUpdateSupportInquiry(inq.id, {
+                                      read: true,
+                                      status: 'resolved',
+                                      adminReply: replyText,
+                                    });
+                                    if (res.success) {
+                                      setReplyDrafts((prev) => ({ ...prev, [inq.id]: '' }));
+                                      showToast('success', `Updated ${inq.referenceCode} in Admin Inbox.`);
+                                    } else {
+                                      showToast('error', res.error || 'Could not save reply.');
+                                    }
+                                  } finally {
+                                    setReplyingInquiryId(null);
+                                  }
+                                }}
+                                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[10px] font-bold uppercase tracking-wider shrink-0 transition-all"
+                              >
+                                {isSendingReply ? 'Saving...' : 'Reply & Resolve'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      <SupportInquiryModal
+        isOpen={showSupportModal}
+        onClose={() => setShowSupportModal(false)}
+        defaultRole="lecturer"
+        defaultName={currentAdminName}
+        onSubmitInquiry={onSubmitSupportInquiry}
+      />
 
       {showScanner && <QrScanner onScan={handleScanResult} onClose={() => setShowScanner(false)} />}
     </div>

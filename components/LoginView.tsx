@@ -3,7 +3,13 @@ import { BrandLogoIcon } from './icons/BrandLogoIcon';
 import { UserPlusIcon } from './icons/UserPlusIcon';
 import { EyeIcon } from './icons/EyeIcon';
 import { EyeSlashIcon } from './icons/EyeSlashIcon';
+import { XMarkIcon } from './icons/XMarkIcon';
 import { validateSignupPassword } from '../utils/passwordPolicy';
+import {
+  SupportInquiryModal,
+  type SubmitSupportInquiryPayload,
+  type SubmitSupportInquiryResult,
+} from './SupportInquiryModal';
 
 type LoginMode = 'signin' | 'signup' | 'activate-pin' | 'forgot-request' | 'forgot-reset' | 'setup-admin';
 
@@ -37,6 +43,7 @@ interface LoginViewProps {
   onSetupAdmin?: (params: { email: string; password: string }) => Promise<{ success: boolean; message?: string }>;
   activationNotice?: { type: 'success' | 'error'; message: string } | null;
   onDismissActivationNotice?: () => void;
+  onSubmitSupportInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
@@ -49,8 +56,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onSetupAdmin,
   activationNotice,
   onDismissActivationNotice,
+  onSubmitSupportInquiry,
 }) => {
   const [mode, setMode] = useState<LoginMode>(() => (needsAdminSetup ? 'setup-admin' : 'signin'));
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [showSupportModal, setShowSupportModal] = useState(false);
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [activationPin, setActivationPin] = useState('');
@@ -90,6 +100,17 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [resendCooldown]);
+
+  useEffect(() => {
+    if (!showPrivacyModal) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowPrivacyModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showPrivacyModal]);
 
   const switchMode = (nextMode: LoginMode) => {
     setMode(nextMode);
@@ -730,7 +751,129 @@ export const LoginView: React.FC<LoginViewProps> = ({
             </div>
           )}
         </form>
+
+        <div className="mt-5 pt-4 border-t border-gray-100 flex items-center justify-center gap-3 text-[11px] font-medium text-gray-500">
+          <button
+            type="button"
+            onClick={() => setShowPrivacyModal(true)}
+            className="hover:text-gray-800 transition-colors focus:outline-none focus:underline"
+          >
+            Privacy &amp; Policy
+          </button>
+          <span className="text-gray-300" aria-hidden="true">&middot;</span>
+          <button
+            type="button"
+            onClick={() => setShowSupportModal(true)}
+            className="hover:text-gray-800 transition-colors focus:outline-none focus:underline"
+          >
+            Support &amp; Inquiries
+          </button>
+        </div>
       </div>
+
+      {showPrivacyModal && (
+        <div
+          className="fixed inset-0 bg-black/70 backdrop-blur-md z-[150] flex items-center justify-center p-3 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="privacy-policy-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowPrivacyModal(false);
+          }}
+        >
+          <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl p-5 sm:p-7 relative flex flex-col max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div>
+                <h2
+                  id="privacy-policy-modal-title"
+                  className="text-lg sm:text-xl font-bold text-gray-900 tracking-tight"
+                >
+                  Privacy &amp; Policy
+                </h2>
+                <p className="text-xs font-medium text-gray-500 mt-0.5">
+                  How Smart QR Attendance handles institutional account and check-in data
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPrivacyModal(false)}
+                aria-label="Close Privacy & Policy modal"
+                className="w-9 h-9 rounded-full bg-gray-100 hover:bg-gray-200 text-gray-500 hover:text-gray-800 flex items-center justify-center shrink-0 transition-colors"
+              >
+                <XMarkIcon className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-xs text-gray-600 leading-relaxed">
+              <div className="bg-gray-50 border border-gray-100 rounded-2xl p-3.5">
+                <h3 className="text-[11px] font-bold uppercase tracking-wider text-gray-800 mb-1">
+                  1. Attendance &amp; Account Information
+                </h3>
+                <p>
+                  We store only the details required to verify class attendance and manage courses, including your name, student or staff ID, institutional email address, course enrollment, and check-in timestamps.
+                </p>
+              </div>
+
+              <div className="bg-gray-50 border border-gray-100 rounded-2xl p-3.5">
+                <h3 className="text-[11px] font-bold uppercase tracking-wider text-gray-800 mb-1">
+                  2. QR Verification &amp; Optional Location Checks
+                </h3>
+                <p>
+                  Rotating QR tokens and browser device identifiers prevent duplicate or proxy check-ins. When campus geofencing is enabled by a lecturer, location coordinates are verified only at the moment of check-in and are not continuously tracked.
+                </p>
+              </div>
+
+              <div className="bg-gray-50 border border-gray-100 rounded-2xl p-3.5">
+                <h3 className="text-[11px] font-bold uppercase tracking-wider text-gray-800 mb-1">
+                  3. Security, Sessions &amp; Access
+                </h3>
+                <p>
+                  Authenticated sessions use protected HTTP-only cookies and encrypted transit. Course records are accessible only to authorized administrators, assigned course owners, and approved co-lecturers.
+                </p>
+              </div>
+
+              <div className="bg-gray-50 border border-gray-100 rounded-2xl p-3.5">
+                <h3 className="text-[11px] font-bold uppercase tracking-wider text-gray-800 mb-1">
+                  4. Questions &amp; Data Requests
+                </h3>
+                <p>
+                  If you have questions about attendance records, account activation, or data removal, please contact the system administrator through{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPrivacyModal(false);
+                      setShowSupportModal(true);
+                    }}
+                    className="font-bold text-brand-primary hover:underline"
+                  >
+                    Support &amp; Inquiries
+                  </button>
+                  .
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-5 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowPrivacyModal(false)}
+                className="px-5 py-2.5 rounded-xl bg-gray-900 hover:bg-black text-white text-xs font-bold uppercase tracking-wider transition-all"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <SupportInquiryModal
+        isOpen={showSupportModal}
+        onClose={() => setShowSupportModal(false)}
+        defaultRole="lecturer"
+        defaultName={username.trim()}
+        defaultContact={email.trim()}
+        onSubmitInquiry={onSubmitSupportInquiry}
+      />
     </div>
   );
 };

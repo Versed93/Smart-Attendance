@@ -445,8 +445,8 @@ export const StandaloneClassroomView: React.FC = () => {
       if (new URLSearchParams(window.location.search).get('demo') === '1') {
         const tokenAge = Date.now() - (syncState.qrTokenIat || 0);
         const fallbackAge = Date.now() - (fallbackToken.qrTokenIat || 0);
-        if (syncState.qrToken && tokenAge < 20000) return;
-        if (fallbackToken.qrToken && fallbackAge < 20000) return;
+        if (syncState.qrToken && tokenAge < 15000) return;
+        if (fallbackToken.qrToken && fallbackAge < 15000) return;
         const now = Date.now();
         setFallbackToken({
           qrToken: `demo_qr_${now}`,
@@ -455,7 +455,7 @@ export const StandaloneClassroomView: React.FC = () => {
           pinRequired: Boolean(syncState.pinRequired),
           classroomPin: syncState.classroomPin || '4829',
         });
-      } else if (typeof BroadcastChannel !== 'undefined' && (!syncState.qrToken || Date.now() - (syncState.qrTokenIat || 0) >= 21000)) {
+      } else if (typeof BroadcastChannel !== 'undefined' && (!syncState.qrToken || Date.now() - (syncState.qrTokenIat || 0) >= 16000)) {
         try {
           const ch = new BroadcastChannel(getClassroomChannelName());
           ch.postMessage({ type: 'CLASSROOM_REQUEST_STATE' });

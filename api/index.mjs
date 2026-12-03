@@ -451,6 +451,7 @@ async function verifyPinChallengeToken(token) {
 var QR_TOKEN_VALIDITY_MS = 60 * 1e3;
 var CHECKIN_GRANT_VALIDITY_MS = 10 * 60 * 1e3;
 var PIN_CACHE_TTL_MS = 3e3;
+var ROSTER_CACHE_TTL_MS = 30 * 1e3;
 function computeClientDeviceHash(deviceNonce, userAgent) {
   const cleanNonce = typeof deviceNonce === "string" ? deviceNonce.trim() : "";
   if (!cleanNonce || cleanNonce.length < 16) return "";
@@ -458,8 +459,10 @@ function computeClientDeviceHash(deviceNonce, userAgent) {
   return crypto.createHash("sha256").update(`${cleanNonce}|${ua}`).digest("hex").slice(0, 32);
 }
 var activePinCache = /* @__PURE__ */ new Map();
+var courseRosterCache = /* @__PURE__ */ new Map();
 var usedScanNonces = /* @__PURE__ */ new Map();
 var checkinGrantPinFailures = /* @__PURE__ */ new Map();
+var checkinGrantLookupCounts = /* @__PURE__ */ new Map();
 var revokedSessionsCache = /* @__PURE__ */ new Map();
 var lastDbMaintenanceAt = 0;
 async function revokeSessionRecord(sessionId, expMs = Date.now() + SESSION_TTL_MS) {
@@ -1758,6 +1761,26 @@ async function resolveRosterForCourse(params) {
   }
   return cfg.knownStudentsV2;
 }
+async function resolveRosterForCourseCached(params) {
+  const cleanCourse = normalizeCourseNameKey(String(params.courseName || ""));
+  const cleanId = String(params.courseId || "").trim();
+  const cacheKey = `${cleanId}|${cleanCourse}`;
+  const now = Date.now();
+  const cached = courseRosterCache.get(cacheKey);
+  if (cached && now - cached.fetchedAt < ROSTER_CACHE_TTL_MS) {
+    return cached.students;
+  }
+  const students = await resolveRosterForCourse(params);
+  courseRosterCache.set(cacheKey, { students, fetchedAt: now });
+  if (courseRosterCache.size > 200) {
+    for (const [k, v] of courseRosterCache.entries()) {
+      if (now - v.fetchedAt >= ROSTER_CACHE_TTL_MS) {
+        courseRosterCache.delete(k);
+      }
+    }
+  }
+  return students;
+}
 function createApiApp() {
   const app2 = express();
   app2.set("trust proxy", 1);
@@ -1777,10 +1800,11 @@ function createApiApp() {
   });
   app2.use(express.json({ limit: "5mb" }));
   const authLimiter = createRateLimiter({ windowMs: 5 * 60 * 1e3, max: 15, keyPrefix: "auth" });
+  const supportLimiter = createRateLimiter({ windowMs: 5 * 60 * 1e3, max: 10, keyPrefix: "support" });
   const qrIpLimiter = createRateLimiter({ windowMs: 60 * 1e3, max: 3e3, keyPrefix: "qr-ip" });
   const qrDeviceLimiter = createRateLimiter({
     windowMs: 60 * 1e3,
-    max: 40,
+    max: 60,
     keyPrefix: "qr-dev",
     skip: (req) => {
       if (String(req.headers.authorization || "").startsWith("Bearer ") || req.body?.kioskMode === true) {
@@ -2570,6 +2594,119 @@ function createApiApp() {
       res.status(500).json({ success: false, error: "Failed to load student roster." });
     }
   });
+  app2.post("/api/student/lookup-id", qrIpLimiter, qrDeviceLimiter, async (req, res) => {
+    try {
+      const cleanId = normalizeStudentId(String(req.body?.studentId || ""));
+      if (cleanId.length < 2) {
+        res.json({ success: true, found: false });
+        return;
+      }
+      const authHeader = String(req.headers.authorization || "");
+      let lookupCourseName = String(req.body?.courseName || "General Session").trim();
+      let lookupCourseId = String(req.body?.courseId || "").trim();
+      if (authHeader.startsWith("Bearer ") || req.body?.kioskMode === true) {
+        const verified = await verifySessionRequest(req);
+        if (verified.errorStatus || !verified.auth) {
+          res.status(verified.errorStatus || 401).json({
+            success: false,
+            message: verified.errorMessage || "Session expired or revoked."
+          });
+          return;
+        }
+        if (verified.viaCookie && !isValidCookieMutationRequest(req)) {
+          res.status(403).json({ success: false, message: "Cross-origin cookie request blocked." });
+          return;
+        }
+        if (verified.auth.role !== "admin") {
+          const coursesObj = await fbGet("courses") || {};
+          const access = resolveCourseAccess({
+            coursesObj,
+            courseId: lookupCourseId,
+            courseName: lookupCourseName,
+            auth: verified.auth
+          });
+          if (!access.allowed) {
+            res.status(403).json({ success: false, message: "Access denied for this subject." });
+            return;
+          }
+        }
+      } else {
+        const platformCheck = detectSharedPlatformFromMetadata({
+          userAgent: String(req.headers["user-agent"] || ""),
+          referer: String(req.headers.referer || req.headers.referrer || "")
+        });
+        if (platformCheck.blocked) {
+          res.status(403).json({
+            success: false,
+            code: "QR_SHARED_PLATFORM_BLOCKED",
+            message: platformCheck.reason || "QR access blocked on shared messaging or social platforms."
+          });
+          return;
+        }
+        const checkinToken = String(req.body?.checkinToken || "").trim();
+        const verifiedGrant = await verifyCheckinGrant(checkinToken);
+        if (!verifiedGrant) {
+          res.status(401).json({
+            success: false,
+            code: "GRANT_EXPIRED",
+            message: "QR verification expired. Please scan the live QR code again."
+          });
+          return;
+        }
+        const requestDeviceHash = computeClientDeviceHash(
+          req.body?.deviceNonce,
+          req.headers["user-agent"]
+        );
+        if (!verifiedGrant.deviceHash || !requestDeviceHash || !timingSafeStringEqual(requestDeviceHash, verifiedGrant.deviceHash)) {
+          res.status(403).json({
+            success: false,
+            code: "QR_DEVICE_MISMATCH",
+            message: "Device verification mismatch."
+          });
+          return;
+        }
+        const now = Date.now();
+        pruneUsedScanNonces(now);
+        if (usedScanNonces.has(verifiedGrant.nonce)) {
+          res.status(409).json({
+            success: false,
+            code: "QR_ALREADY_USED",
+            message: "This QR scan has already been used."
+          });
+          return;
+        }
+        const prevLookups = checkinGrantLookupCounts.get(verifiedGrant.nonce) || 0;
+        if (prevLookups >= 25) {
+          res.status(429).json({
+            success: false,
+            code: "RATE_LIMITED",
+            message: "Too many ID lookup attempts for this scan."
+          });
+          return;
+        }
+        checkinGrantLookupCounts.set(verifiedGrant.nonce, prevLookups + 1);
+        lookupCourseName = verifiedGrant.courseName || lookupCourseName;
+        lookupCourseId = verifiedGrant.courseId || lookupCourseId;
+      }
+      const roster = await resolveRosterForCourseCached({
+        courseName: lookupCourseName,
+        courseId: lookupCourseId
+      });
+      const match = roster.find((s) => normalizeStudentId(s.id || "") === cleanId);
+      if (!match) {
+        res.json({ success: true, found: false });
+        return;
+      }
+      res.json({
+        success: true,
+        found: true,
+        studentId: String(match.id).trim().toUpperCase(),
+        name: String(match.name).trim().toUpperCase()
+      });
+    } catch {
+      res.status(500).json({ success: false, found: false });
+    }
+  });
   app2.post("/api/qr/token", requireAuth, async (req, res) => {
     try {
       const auth = req.auth;
@@ -2970,7 +3107,7 @@ function createApiApp() {
   app2.get("/api/dashboard/sync", requireAuth, async (req, res) => {
     try {
       const auth = req.auth;
-      const [cfg, coursesObj, userPref, historyRaw, usersObj, sessionsObj, notifsObj, userNotifsObj] = await Promise.all([
+      const [cfg, coursesObj, userPref, historyRaw, usersObj, sessionsObj, notifsObj, userNotifsObj, supportInquiriesObj] = await Promise.all([
         getAppConfig(),
         fbGet("courses"),
         fbGet(`user_preferences/${auth.uid}`),
@@ -2978,7 +3115,8 @@ function createApiApp() {
         fbGet("app_users"),
         auth.role === "admin" ? fbGet("admin_logins") : Promise.resolve(null),
         auth.role === "admin" ? fbGet("admin_notifications") : Promise.resolve(null),
-        fbGet(`user_notifications/${auth.uid}`)
+        fbGet(`user_notifications/${auth.uid}`),
+        auth.role === "admin" ? fbGet("support_inquiries") : Promise.resolve(null)
       ]);
       const allCourses = coursesObj && typeof coursesObj === "object" ? Object.values(coursesObj).filter((c) => c && c.id && c.courseName).map(normalizeCourse) : [];
       const scopedCourses = allCourses.filter((c) => canAccessCourse(c, auth)).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
@@ -3006,6 +3144,7 @@ function createApiApp() {
       const sessions = auth.role === "admin" && sessionsObj && typeof sessionsObj === "object" ? Object.values(sessionsObj).filter((s) => s && s.id && s.adminName).sort((a, b) => (b.lastActiveTime || b.loginTime || 0) - (a.lastActiveTime || a.loginTime || 0)) : [];
       const notifications = auth.role === "admin" && notifsObj && typeof notifsObj === "object" ? Object.values(notifsObj).filter((n) => n && n.id).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)) : [];
       const userNotifications = userNotifsObj && typeof userNotifsObj === "object" ? Object.values(userNotifsObj).filter((n) => n && n.id).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)) : [];
+      const supportInquiries = auth.role === "admin" && supportInquiriesObj && typeof supportInquiriesObj === "object" ? Object.values(supportInquiriesObj).filter((item) => item && item.id).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)) : [];
       res.json({
         success: true,
         user: { id: auth.uid, username: auth.username, role: auth.role },
@@ -3033,7 +3172,8 @@ function createApiApp() {
         coLecturerOptions,
         sessions,
         notifications,
-        userNotifications
+        userNotifications,
+        supportInquiries
       });
     } catch {
       res.status(500).json({ success: false, error: "Failed to sync dashboard state." });
@@ -4988,6 +5128,149 @@ Verification link: ${testLink}
   });
   app2.delete("/api/admin/notifications", requireAuth, requireAdmin, async (_req, res) => {
     await fbDelete("admin_notifications");
+    res.json({ success: true });
+  });
+  const ALLOWED_SUPPORT_CATEGORIES = /* @__PURE__ */ new Set([
+    "general",
+    "technical",
+    "account_help",
+    "qr_attendance",
+    "feedback"
+  ]);
+  app2.post("/api/support/inquiries", supportLimiter, async (req, res) => {
+    try {
+      const senderName = String(req.body?.senderName || "").trim().slice(0, 100);
+      const senderContact = String(req.body?.senderContact || "").trim().slice(0, 140);
+      const subject = String(req.body?.subject || "").trim().slice(0, 140);
+      const message = String(req.body?.message || "").trim().slice(0, 2e3);
+      const rawCategory = String(req.body?.category || "general").trim();
+      const category = ALLOWED_SUPPORT_CATEGORIES.has(rawCategory) ? rawCategory : "general";
+      if (senderName.length < 2) {
+        res.status(400).json({ success: false, message: "Please enter your name (at least 2 characters)." });
+        return;
+      }
+      if (subject.length < 2) {
+        res.status(400).json({ success: false, message: "Please enter a subject for your inquiry." });
+        return;
+      }
+      if (message.length < 3) {
+        res.status(400).json({ success: false, message: "Please enter your comment or inquiry message." });
+        return;
+      }
+      let senderUserId;
+      let senderUsername;
+      let senderRole = req.body?.senderRole === "student" ? "student" : req.body?.senderRole === "lecturer" ? "lecturer" : "visitor";
+      const verified = await verifySessionRequest(req).catch(() => ({
+        auth: null,
+        viaCookie: false,
+        errorStatus: 401,
+        errorMessage: ""
+      }));
+      if (verified?.auth) {
+        if (verified.viaCookie && !isValidCookieMutationRequest(req)) {
+          res.status(403).json({ success: false, message: "Cross-origin cookie request blocked." });
+          return;
+        }
+        senderUserId = verified.auth.uid;
+        senderUsername = verified.auth.username;
+        senderRole = verified.auth.role;
+      }
+      const now = Date.now();
+      const inquiryId = `inq_${now}_${crypto.randomBytes(4).toString("hex")}`;
+      const referenceCode = `SUP-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+      const inquiry = {
+        id: inquiryId,
+        referenceCode,
+        senderName,
+        senderContact,
+        senderRole,
+        ...senderUserId ? { senderUserId } : {},
+        ...senderUsername ? { senderUsername } : {},
+        category,
+        subject,
+        message,
+        status: "open",
+        read: false,
+        createdAt: now,
+        updatedAt: now
+      };
+      await fbPut(`support_inquiries/${inquiryId}`, inquiry);
+      res.json({
+        success: true,
+        inquiry: {
+          id: inquiry.id,
+          referenceCode: inquiry.referenceCode,
+          createdAt: inquiry.createdAt
+        },
+        message: `Your inquiry (${referenceCode}) has been delivered to the Admin Inbox.`
+      });
+    } catch {
+      res.status(500).json({ success: false, message: "Could not send support inquiry right now." });
+    }
+  });
+  app2.patch("/api/admin/support-inquiries/:id", requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const auth = req.auth;
+      const inquiryId = String(req.params.id || "").trim();
+      if (!isValidRouteId(inquiryId)) {
+        res.status(400).json({ success: false, error: "Invalid inquiry ID." });
+        return;
+      }
+      const existing = await fbGet(`support_inquiries/${inquiryId}`);
+      if (!existing || !existing.id) {
+        res.status(404).json({ success: false, error: "Support inquiry not found." });
+        return;
+      }
+      const now = Date.now();
+      const nextRead = typeof req.body?.read === "boolean" ? req.body.read : true;
+      const nextStatus = req.body?.status === "resolved" || req.body?.status === "open" ? req.body.status : existing.status || "open";
+      const hasReply = typeof req.body?.adminReply === "string";
+      const trimmedReply = hasReply ? req.body.adminReply.trim().slice(0, 1500) : void 0;
+      const patchPayload = {
+        read: nextRead,
+        status: trimmedReply ? "resolved" : nextStatus,
+        updatedAt: now,
+        ...trimmedReply ? {
+          adminReply: trimmedReply,
+          repliedAt: now,
+          repliedBy: auth.username
+        } : {}
+      };
+      await fbPatch(`support_inquiries/${inquiryId}`, patchPayload);
+      const updated = { ...existing, ...patchPayload };
+      if (trimmedReply && existing.senderUserId && trimmedReply !== existing.adminReply) {
+        await createUserSystemNotification({
+          userId: existing.senderUserId,
+          type: "support_reply",
+          title: `Admin Reply (${existing.referenceCode})`,
+          message: `Re: "${existing.subject}" \u2014 ${trimmedReply}`
+        });
+      }
+      res.json({ success: true, inquiry: updated });
+    } catch {
+      res.status(500).json({ success: false, error: "Failed to update support inquiry." });
+    }
+  });
+  app2.delete("/api/admin/support-inquiries/:id", requireAuth, requireAdmin, async (req, res) => {
+    const inquiryId = String(req.params.id || "").trim();
+    if (!isValidRouteId(inquiryId)) {
+      res.status(400).json({ success: false, error: "Invalid inquiry ID." });
+      return;
+    }
+    await fbDelete(`support_inquiries/${inquiryId}`);
+    res.json({ success: true });
+  });
+  app2.delete("/api/admin/support-inquiries", requireAuth, requireAdmin, async (req, res) => {
+    const scope = String(req.query.scope || "resolved").trim().toLowerCase();
+    if (scope === "all") {
+      await fbDelete("support_inquiries");
+      res.json({ success: true });
+      return;
+    }
+    const itemsObj = await fbGet("support_inquiries") || {};
+    await Promise.all(
+      Object.values(itemsObj).filter((item) => item && item.status === "resolved" && isValidRouteId(item.id)).map((item) => fbDelete(`support_inquiries/${item.id}`))
+    );
     res.json({ success: true });
   });
   app2.use((err, req, res, next) => {

@@ -6,6 +6,7 @@ import type {
   CourseProfile,
   SheetTabCandidate,
   Student,
+  SupportInquiry,
   UserNotification,
 } from '../types';
 import type { PreRegisteredStudent } from '../studentList';
@@ -22,6 +23,7 @@ export interface DemoSandboxSnapshot {
   sessions: AdminSessionActivity[];
   adminNotifications: AdminNotification[];
   userNotifications: UserNotification[];
+  supportInquiries: SupportInquiry[];
   sheetTabs: SheetTabCandidate[];
 }
 
@@ -263,6 +265,42 @@ export function createDemoSandboxSnapshot(): DemoSandboxSnapshot {
     },
   ];
 
+  const supportInquiries: SupportInquiry[] = [
+    {
+      id: 'demo_inq_1',
+      referenceCode: 'SUP-4F92A1',
+      senderName: 'PRIYA NAIR',
+      senderContact: 'S2026003',
+      senderRole: 'student',
+      category: 'qr_attendance',
+      subject: 'Unable to detect student ID auto-fill for new intake',
+      message: 'Hi Admin, my friend joined the class late and could not see their name after entering Student ID.',
+      status: 'open',
+      read: false,
+      createdAt: now - 25 * 60 * 1000,
+      updatedAt: now - 25 * 60 * 1000,
+    },
+    {
+      id: 'demo_inq_2',
+      referenceCode: 'SUP-19C8E4',
+      senderName: 'dr_sara',
+      senderContact: 'sara.demo@university.edu',
+      senderRole: 'lecturer',
+      senderUserId: 'demo_lect_sara',
+      senderUsername: 'dr_sara',
+      category: 'general',
+      subject: 'Requesting Google Sheet sync permission for IT305',
+      message: 'Please confirm if IT305 Cloud Computing is synced to the master spreadsheet.',
+      status: 'resolved',
+      read: true,
+      createdAt: now - 5 * 60 * 60 * 1000,
+      updatedAt: now - 3 * 60 * 60 * 1000,
+      adminReply: 'Verified — IT305 is synced and active on the master workbook.',
+      repliedAt: now - 3 * 60 * 60 * 1000,
+      repliedBy: 'admin',
+    },
+  ];
+
   const sheetTabs: SheetTabCandidate[] = [
     {
       sheetName: 'CS101 Software Engineering',
@@ -312,6 +350,7 @@ export function createDemoSandboxSnapshot(): DemoSandboxSnapshot {
     sessions,
     adminNotifications,
     userNotifications,
+    supportInquiries,
     sheetTabs,
   };
 }

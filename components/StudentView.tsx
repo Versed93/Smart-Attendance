@@ -10,6 +10,11 @@ import { HistoryIcon } from './icons/HistoryIcon';
 import { TrashIcon } from './icons/TrashIcon';
 import { MapPinIcon } from './icons/MapPinIcon';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  SupportInquiryModal,
+  type SubmitSupportInquiryPayload,
+  type SubmitSupportInquiryResult,
+} from './SupportInquiryModal';
 import type { PreRegisteredStudent } from '../studentList';
 import {
   clearQrSecurityBlock,
@@ -22,6 +27,24 @@ import {
 } from '../utils/qrSecurity';
 
 const QR_REFRESH_INTERVAL = 15;
+
+interface QrVerifyApiResult {
+  ok: boolean;
+  data: {
+    success?: boolean;
+    checkinToken?: string;
+    pinRequired?: boolean;
+    offlineMode?: boolean;
+    courseName?: string;
+    courseId?: string;
+    week?: string;
+    code?: string;
+    message?: string;
+    geoConstraints?: { lat: number; lng: number; radius?: number };
+  } | null;
+}
+
+const qrVerifyInFlightMap = new Map<string, Promise<QrVerifyApiResult>>();
 
 export interface ScanHistory {
   id: string;
@@ -56,6 +79,7 @@ interface StudentViewProps {
   knownStudents: PreRegisteredStudent[];
   onSwitchToTeacher?: () => void;
   onSessionScanned?: (session: { courseName?: string; courseId?: string; week?: string; checkinToken?: string }) => void;
+  onSubmitSupportInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
 }
 
 type Status = 'landing' | 'validating' | 'validating-gps' | 'gps-prompt' | 'form' | 'submitting' | 'success' | 'error' | 'show-student-qr' | 'device-locked' | 'qr-blocked' | 'checking-firebase' | 'history';
@@ -98,8 +122,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
   knownStudents,
   onSwitchToTeacher,
   onSessionScanned,
+  onSubmitSupportInquiry,
 }) => {
   const [name, setName] = useState('');
+  const [showSupportModal, setShowSupportModal] = useState(false);
   const [studentId, setStudentId] = useState('');
   const [status, setStatus] = useState<Status>('validating');
   const [message, setMessage] = useState('');
@@ -150,6 +176,9 @@ export const StudentView: React.FC<StudentViewProps> = ({
   
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const autoFillRef = useRef<{ id?: string; name?: string }>({});
+  const studentIdRef = useRef<string>(studentId);
+  const lookupCacheRef = useRef<Map<string, PreRegisteredStudent | null>>(new Map());
+  const [autoMatchedStudent, setAutoMatchedStudent] = useState<PreRegisteredStudent | null>(null);
   const courseNameRef = useRef<string | undefined>(courseName);
   const courseIdRef = useRef<string | undefined>(courseId);
   const scannedWeekRef = useRef<string | undefined>(scannedWeek);
@@ -167,6 +196,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
     geoConstraints?: { lat: number; lng: number; radius: number };
   } | null>(null);
   const [activeSuggestionField, setActiveSuggestionField] = useState<'id' | 'name' | null>(null);
+
+  useEffect(() => {
+    studentIdRef.current = studentId;
+  }, [studentId]);
 
   useEffect(() => {
     onSessionScannedRef.current = onSessionScanned;
@@ -467,21 +500,33 @@ export const StudentView: React.FC<StudentViewProps> = ({
           } else {
             try {
               const deviceNonce = getOrCreateStudentDeviceNonce();
-              const res = await fetch('/api/qr/verify', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  sig: qrSig,
-                  t: token,
-                  courseName: courseNameRef.current || '',
-                  courseId: courseIdRef.current || '',
-                  week: scannedWeekRef.current || '',
-                  deviceNonce,
-                }),
-              });
-              const data = await res.json().catch(() => null);
+              const inFlightKey = `${scanKey}::${deviceNonce}`;
+              let verifyPromise = qrVerifyInFlightMap.get(inFlightKey);
+              if (!verifyPromise) {
+                verifyPromise = fetch('/api/qr/verify', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    sig: qrSig,
+                    t: token,
+                    courseName: courseNameRef.current || '',
+                    courseId: courseIdRef.current || '',
+                    week: scannedWeekRef.current || '',
+                    deviceNonce,
+                  }),
+                })
+                  .then(async (res) => ({
+                    ok: res.ok,
+                    data: (await res.json().catch(() => null)) as QrVerifyApiResult['data'],
+                  }))
+                  .finally(() => {
+                    qrVerifyInFlightMap.delete(inFlightKey);
+                  });
+                qrVerifyInFlightMap.set(inFlightKey, verifyPromise);
+              }
+              const { ok, data } = await verifyPromise;
               if (cancelled) return;
-              if (!res.ok || !data?.success || !data?.checkinToken) {
+              if (!ok || !data?.success || !data?.checkinToken) {
                 verifiedScanRef.current = null;
                 setCheckinToken('');
                 if (data?.code === 'QR_SHARED_PLATFORM_BLOCKED' || data?.code === 'QR_SECURITY_BLOCKED') {
@@ -713,10 +758,19 @@ export const StudentView: React.FC<StudentViewProps> = ({
     const cleanId = normalizeId(studentId);
     const cleanName = normalizeName(name);
     if (!cleanId || !cleanName) return undefined;
-    return knownStudents.find(
+    const localMatch = knownStudents.find(
       (s) => normalizeId(s.id) === cleanId && normalizeName(s.name) === cleanName
     );
-  }, [knownStudents, studentId, name]);
+    if (localMatch) return localMatch;
+    if (
+      autoMatchedStudent &&
+      normalizeId(autoMatchedStudent.id) === cleanId &&
+      normalizeName(autoMatchedStudent.name) === cleanName
+    ) {
+      return autoMatchedStudent;
+    }
+    return undefined;
+  }, [knownStudents, autoMatchedStudent, studentId, name]);
 
   const isNameRegistered = useMemo(() => {
     const cleanName = normalizeName(name);
@@ -767,18 +821,122 @@ export const StudentView: React.FC<StudentViewProps> = ({
       .slice(0, 6);
   }, [knownStudents, name, studentId, activeSuggestionField]);
 
+  const lookupStudentNameById = useCallback(
+    async (rawId: string) => {
+      const cleanId = normalizeId(rawId);
+      if (cleanId.length < 3) return;
+
+      const localMatch = knownStudents.find((s) => normalizeId(s.id) === cleanId);
+      if (localMatch) {
+        if (normalizeId(studentIdRef.current) !== cleanId) return;
+        const matchedName = localMatch.name.toUpperCase();
+        const matchedId = localMatch.id.toUpperCase();
+        setStudentId(matchedId);
+        setName(matchedName);
+        autoFillRef.current = { id: matchedId, name: matchedName };
+        setAutoMatchedStudent({ id: matchedId, name: matchedName });
+        setFormError('');
+        setActiveSuggestionField(null);
+        return;
+      }
+
+      if (knownStudents.length > 0 || bypassRestrictions || isDemoMode || !checkinToken) {
+        return;
+      }
+
+      const cacheKey = `${checkinToken}:${cleanId}`;
+      if (lookupCacheRef.current.has(cacheKey)) {
+        const cached = lookupCacheRef.current.get(cacheKey);
+        if (cached && normalizeId(studentIdRef.current) === cleanId) {
+          setStudentId(cached.id);
+          setName(cached.name);
+          autoFillRef.current = { id: cached.id, name: cached.name };
+          setAutoMatchedStudent(cached);
+          setFormError('');
+          setActiveSuggestionField(null);
+        }
+        return;
+      }
+
+      try {
+        const deviceNonce = getOrCreateStudentDeviceNonce();
+        const res = await fetch('/api/student/lookup-id', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            checkinToken,
+            deviceNonce,
+            studentId: cleanId,
+          }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => null)) as {
+          found?: boolean;
+          studentId?: string;
+          name?: string;
+        } | null;
+        if (data?.found && data.studentId && data.name) {
+          const matched: PreRegisteredStudent = {
+            id: String(data.studentId).trim().toUpperCase(),
+            name: String(data.name).trim().toUpperCase(),
+          };
+          lookupCacheRef.current.set(cacheKey, matched);
+          if (normalizeId(studentIdRef.current) === cleanId) {
+            setStudentId(matched.id);
+            setName(matched.name);
+            autoFillRef.current = { id: matched.id, name: matched.name };
+            setAutoMatchedStudent(matched);
+            setFormError('');
+            setActiveSuggestionField(null);
+          }
+        } else {
+          lookupCacheRef.current.set(cacheKey, null);
+        }
+      } catch {
+        // Ignore transient lookup errors; student can still type their full name
+      }
+    },
+    [bypassRestrictions, checkinToken, isDemoMode, knownStudents]
+  );
+
+  useEffect(() => {
+    if (status !== 'form' || !checkinToken || bypassRestrictions || isDemoMode || knownStudents.length > 0) {
+      return;
+    }
+    const cleanId = normalizeId(studentId);
+    if (cleanId.length < 3) return;
+    if (autoMatchedStudent && normalizeId(autoMatchedStudent.id) === cleanId) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void lookupStudentNameById(cleanId);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [
+    autoMatchedStudent,
+    bypassRestrictions,
+    checkinToken,
+    isDemoMode,
+    knownStudents.length,
+    lookupStudentNameById,
+    status,
+    studentId,
+  ]);
+
   const selectSuggestedStudent = (student: PreRegisteredStudent) => {
     const cleanId = student.id.toUpperCase();
     const cleanName = student.name.toUpperCase();
     setStudentId(cleanId);
     setName(cleanName);
     autoFillRef.current = { id: cleanId, name: cleanName };
+    setAutoMatchedStudent({ id: cleanId, name: cleanName });
     setFormError('');
     setActiveSuggestionField(null);
   };
 
   const handleIdChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = normalizeId(e.target.value);
+    studentIdRef.current = val;
     setStudentId(val);
     setFormError('');
     setActiveSuggestionField(val.length >= 2 ? 'id' : null);
@@ -790,9 +948,11 @@ export const StudentView: React.FC<StudentViewProps> = ({
       setStudentId(cleanId);
       setName(cleanName);
       autoFillRef.current = { id: cleanId, name: cleanName };
+      setAutoMatchedStudent({ id: cleanId, name: cleanName });
       setFormError('');
       setActiveSuggestionField(null);
     } else {
+      setAutoMatchedStudent(null);
       if (autoFillRef.current.name && normalizeName(name) === normalizeName(autoFillRef.current.name)) {
         setName('');
       }
@@ -877,6 +1037,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
               verifiedScanRef.current = null;
               verifiedGpsRef.current = null;
               autoFillRef.current = {};
+              setAutoMatchedStudent(null);
+              lookupCacheRef.current.clear();
               setActiveSuggestionField(null);
               courseNameRef.current = c || undefined;
               courseIdRef.current = cid || undefined;
@@ -1032,10 +1194,20 @@ export const StudentView: React.FC<StudentViewProps> = ({
                   </div>
               </div>
 
-              <div className="bg-gray-50 border border-gray-100 p-5 rounded-2xl">
-                  <p className="text-[9px] text-gray-400 font-bold leading-relaxed uppercase tracking-widest text-center opacity-70">
-                      Authorized Credentials Required
-                  </p>
+              <div className="bg-gray-50 border border-gray-100 p-4 sm:p-5 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3 text-left">
+                  <div className="text-center sm:text-left">
+                      <p className="text-xs font-bold text-gray-800">Support &amp; Inquiries</p>
+                      <p className="text-[10px] text-gray-500 font-medium mt-0.5">
+                          Send comments or QR questions directly to the Admin Inbox.
+                      </p>
+                  </div>
+                  <button
+                      type="button"
+                      onClick={() => setShowSupportModal(true)}
+                      className="px-3.5 py-2 rounded-xl bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold uppercase tracking-wider transition-all shrink-0 shadow-sm"
+                  >
+                      Open Support
+                  </button>
               </div>
 
               {showScanner && (
@@ -1045,6 +1217,15 @@ export const StudentView: React.FC<StudentViewProps> = ({
                   onSecurityViolation={(reason) => activateQrSecurityLock(reason)}
                 />
               )}
+
+              <SupportInquiryModal
+                isOpen={showSupportModal}
+                onClose={() => setShowSupportModal(false)}
+                defaultRole="student"
+                defaultName={name.trim()}
+                defaultContact={studentId.trim()}
+                onSubmitInquiry={onSubmitSupportInquiry}
+              />
           </div>
       );
   }
@@ -1332,23 +1513,41 @@ export const StudentView: React.FC<StudentViewProps> = ({
         <div className="w-20 h-20 bg-red-50 text-red-500 rounded-3xl flex items-center justify-center mx-auto mb-6"><ExclamationTriangleIcon className="w-12 h-12" /></div>
         <h2 className="text-2xl font-bold text-gray-900 mb-2">Unable to Process</h2>
         <p className="text-sm text-gray-500 font-bold mb-8 px-6">{message}</p>
-        <button
-          type="button"
-          onClick={() => {
-            window.history.replaceState({}, '', window.location.pathname);
-            verifiedScanRef.current = null;
-            verifiedGpsRef.current = null;
-            setCheckinToken('');
-            setQrSig('');
-            setToken('');
-            setMessage('');
-            setFormError('');
-            setStatus('landing');
-          }}
-          className="w-full bg-red-600 text-white font-bold py-4 rounded-xl hover:bg-red-700 transition-all active:scale-95 shadow-lg uppercase tracking-widest text-xs"
-        >
-          Try Scanning Again
-        </button>
+        <div className="space-y-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              window.history.replaceState({}, '', window.location.pathname);
+              verifiedScanRef.current = null;
+              verifiedGpsRef.current = null;
+              setCheckinToken('');
+              setQrSig('');
+              setToken('');
+              setMessage('');
+              setFormError('');
+              setStatus('landing');
+            }}
+            className="w-full bg-red-600 text-white font-bold py-4 rounded-xl hover:bg-red-700 transition-all active:scale-95 shadow-lg uppercase tracking-widest text-xs"
+          >
+            Try Scanning Again
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSupportModal(true)}
+            className="w-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold py-3 rounded-xl transition-all uppercase tracking-widest text-[11px]"
+          >
+            Report Issue to Admin Inbox
+          </button>
+        </div>
+
+        <SupportInquiryModal
+          isOpen={showSupportModal}
+          onClose={() => setShowSupportModal(false)}
+          defaultRole="student"
+          defaultName={name.trim()}
+          defaultContact={studentId.trim()}
+          onSubmitInquiry={onSubmitSupportInquiry}
+        />
       </div>
     );
   }
@@ -1401,7 +1600,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
             value={studentId} 
             onChange={handleIdChange}
             onFocus={() => { if (normalizeId(studentId).length >= 2 && !matchedStudent) setActiveSuggestionField('id'); }}
-            onBlur={() => setTimeout(() => setActiveSuggestionField((prev) => (prev === 'id' ? null : prev)), 150)}
+            onBlur={() => {
+              setTimeout(() => setActiveSuggestionField((prev) => (prev === 'id' ? null : prev)), 150);
+              void lookupStudentNameById(studentId);
+            }}
             className="w-full border-2 border-gray-100 bg-gray-50 rounded-2xl p-4 font-mono font-bold uppercase focus:bg-white focus:border-indigo-600 transition-all outline-none placeholder:font-sans placeholder:text-gray-400 placeholder:text-xs placeholder:normal-case" 
             placeholder="Enter Student ID (auto-fills name)"
             required

@@ -80,6 +80,33 @@ export interface AdminNotification {
   courseName?: string;
 }
 
+export type SupportInquiryCategory =
+  | 'general'
+  | 'technical'
+  | 'account_help'
+  | 'qr_attendance'
+  | 'feedback';
+
+export interface SupportInquiry {
+  id: string;
+  referenceCode: string;
+  senderName: string;
+  senderContact: string;
+  senderRole: 'student' | 'lecturer' | 'admin' | 'visitor';
+  senderUserId?: string;
+  senderUsername?: string;
+  category: SupportInquiryCategory;
+  subject: string;
+  message: string;
+  status: 'open' | 'resolved';
+  read: boolean;
+  createdAt: number;
+  updatedAt: number;
+  adminReply?: string;
+  repliedAt?: number;
+  repliedBy?: string;
+}
+
 export interface UserNotification {
   id: string;
   userId: string;
@@ -88,7 +115,8 @@ export interface UserNotification {
     | 'course_assigned'
     | 'co_lecturer_added'
     | 'co_lecturer_removed'
-    | 'system_update';
+    | 'system_update'
+    | 'support_reply';
   title: string;
   message: string;
   createdAt: number;

@@ -230,7 +230,7 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(replaySession.body.authenticated).toBe(false);
   });
 
-  it('keeps QR tokens valid across the 20s rotation / 60s scan window and grants 10m form completion time', async () => {
+  it('keeps QR tokens valid across the 15s rotation / 60s grace window and grants 10m form completion time', async () => {
     vi.useFakeTimers();
     const baseTime = new Date('2026-12-01T08:00:00.000Z').getTime();
     vi.setSystemTime(baseTime);
@@ -252,7 +252,7 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(tokenRes.body.ttlMs).toBe(60000);
     const sig = String(tokenRes.body.qrToken);
 
-    // At +45s (past the 20s visual rotation, inside 60s server scan window), verification succeeds
+    // At +45s (past the 15s visual rotation, inside 60s server grace window), verification succeeds
     vi.setSystemTime(baseTime + 45000);
     const validRes = await request(app)
       .post('/api/qr/verify')
@@ -260,6 +260,46 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(validRes.status).toBe(200);
     expect(validRes.body.success).toBe(true);
     expect(validRes.body.checkinToken).toBeTruthy();
+
+    // Grant-protected Student ID lookup auto-fills registered student's name
+    const unauthLookup = await request(app)
+      .post('/api/student/lookup-id')
+      .send({ studentId: 'BCS2301001', deviceNonce: 'device-nonce-abcdef1234567890' });
+    expect(unauthLookup.status).toBe(401);
+
+    const wrongDeviceLookup = await request(app)
+      .post('/api/student/lookup-id')
+      .send({
+        checkinToken: String(validRes.body.checkinToken),
+        deviceNonce: 'other-device-nonce-999999999999',
+        studentId: 'BCS2301001',
+      });
+    expect(wrongDeviceLookup.status).toBe(403);
+
+    const validLookup = await request(app)
+      .post('/api/student/lookup-id')
+      .send({
+        checkinToken: String(validRes.body.checkinToken),
+        deviceNonce: 'device-nonce-abcdef1234567890',
+        studentId: 'bcs 2301001',
+      });
+    expect(validLookup.status).toBe(200);
+    expect(validLookup.body).toEqual({
+      success: true,
+      found: true,
+      studentId: 'BCS2301001',
+      name: 'ALICE TAN',
+    });
+
+    const unknownLookup = await request(app)
+      .post('/api/student/lookup-id')
+      .send({
+        checkinToken: String(validRes.body.checkinToken),
+        deviceNonce: 'device-nonce-abcdef1234567890',
+        studentId: 'BCS9999999',
+      });
+    expect(unknownLookup.status).toBe(200);
+    expect(unknownLookup.body).toEqual({ success: true, found: false });
 
     // Tampered signature rejected
     const tamperedRes = await request(app)
@@ -447,9 +487,9 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
       expect(res.status).toBe(200);
     }
 
-    // One abusive device spamming > 40 scans/min gets throttled
+    // One abusive device spamming > 60 scans/min gets throttled
     const spamNonce = 'abusive-spam-device-00000001';
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 60; i++) {
       const okRes = await request(app)
         .post('/api/qr/verify')
         .set('X-Forwarded-For', '203.0.113.10')
@@ -640,4 +680,120 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
       .set('Authorization', `Bearer ${tokenC}`);
     expect(oldTokenCheck.status).toBe(401);
   });
+
+  it('routes student and lecturer support inquiries into Admin Inbox and notifies authenticated senders on reply', async () => {
+    const app = createApiApp();
+    const { cookieHeader: adminCookie } = await setupAdminAndGetCookie(app);
+
+    // Create & activate an ordinary lecturer to verify RBAC isolation + reply notifications
+    await request(app)
+      .post('/api/auth/signup')
+      .send({ username: 'lect_support', email: 'lect_support@uts.edu.my', password: 'StrongPassword!123' });
+
+    const initialAdminSync = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+    const lectSupport = (initialAdminSync.body.users as Array<{ id: string; username: string }>).find(
+      (u) => u.username === 'lect_support'
+    )!;
+
+    const approveRes = await request(app)
+      .post(`/api/admin/users/${lectSupport.id}/activate`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({});
+    await request(app)
+      .post('/api/auth/activate')
+      .send({ usernameOrEmail: 'lect_support', pin: String(approveRes.body.pin) });
+    const loginRes = await request(app)
+      .post('/api/auth/login')
+      .send({ usernameOrEmail: 'lect_support', password: 'StrongPassword!123' });
+    const lectToken = String(loginRes.body.token);
+
+    // 1. Public student submits inquiry without logging in
+    const studentSubmit = await request(app)
+      .post('/api/support/inquiries')
+      .send({
+        senderName: 'ALICE TAN',
+        senderContact: 'BCS2301001',
+        senderRole: 'student',
+        category: 'qr_attendance',
+        subject: 'Cannot scan classroom QR',
+        message: 'Camera says code expired when entering room.',
+      });
+    expect(studentSubmit.status).toBe(200);
+    expect(studentSubmit.body.success).toBe(true);
+    expect(String(studentSubmit.body.inquiry?.referenceCode || '')).toMatch(/^SUP-/);
+
+    // 2. Authenticated lecturer submits inquiry (links senderUserId automatically)
+    const lectSubmit = await request(app)
+      .post('/api/support/inquiries')
+      .set('Authorization', `Bearer ${lectToken}`)
+      .send({
+        senderName: 'lect_support',
+        senderContact: 'lect_support@uts.edu.my',
+        senderRole: 'lecturer',
+        category: 'technical',
+        subject: 'Need sheet ownership review',
+        message: 'Please review CS202 spreadsheet mapping.',
+      });
+    expect(lectSubmit.status).toBe(200);
+    const lectInquiryId = String(lectSubmit.body.inquiry?.id || '');
+    expect(lectInquiryId).toBeTruthy();
+
+    // 3. Non-admin lecturer sync must NOT expose other users' Admin Inbox inquiries
+    const lectSyncBefore = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${lectToken}`);
+    expect(lectSyncBefore.status).toBe(200);
+    expect(lectSyncBefore.body.supportInquiries).toEqual([]);
+
+    // Non-admin cannot modify Admin Inbox
+    const nonAdminPatch = await request(app)
+      .patch(`/api/admin/support-inquiries/${lectInquiryId}`)
+      .set('Authorization', `Bearer ${lectToken}`)
+      .send({ status: 'resolved' });
+    expect(nonAdminPatch.status).toBe(403);
+
+    // 4. Admin sees both inquiries in /api/dashboard/sync and replies to the lecturer inquiry
+    const adminSync = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+    expect(adminSync.status).toBe(200);
+    const inbox = adminSync.body.supportInquiries as Array<{ id: string; subject: string; status: string }>;
+    expect(inbox.length).toBe(2);
+
+    const replyRes = await request(app)
+      .patch(`/api/admin/support-inquiries/${lectInquiryId}`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({
+        read: true,
+        status: 'resolved',
+        adminReply: 'Updated your sheet ownership in Admin Control.',
+      });
+    expect(replyRes.status).toBe(200);
+    expect(replyRes.body.inquiry.status).toBe('resolved');
+    expect(replyRes.body.inquiry.adminReply).toBe('Updated your sheet ownership in Admin Control.');
+
+    // Lecturer receives an in-app 'support_reply' notification on sync
+    const lectSyncAfter = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${lectToken}`);
+    expect(lectSyncAfter.status).toBe(200);
+    const notifs = lectSyncAfter.body.userNotifications as Array<{ type: string; message: string }>;
+    expect(notifs.some((n) => n.type === 'support_reply' && n.message.includes('Updated your sheet ownership'))).toBe(
+      true
+    );
+
+    // 5. Admin clears resolved inquiries (leaves open student inquiry)
+    const clearResolved = await request(app)
+      .delete('/api/admin/support-inquiries?scope=resolved')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance');
+    expect(clearResolved.status).toBe(200);
+
+    const adminSyncAfterClear = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+    const remaining = adminSyncAfterClear.body.supportInquiries as Array<{ senderName: string; status: string }>;
+    expect(remaining.length).toBe(1);
+    expect(remaining[0].senderName).toBe('ALICE TAN');
+    expect(remaining[0].status).toBe('open');
+  });
 });
+

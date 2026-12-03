@@ -3,6 +3,7 @@ import { TeacherView } from './components/TeacherView';
 import { StudentView } from './components/StudentView';
 import { LoginView } from './components/LoginView';
 import { StandaloneClassroomView } from './components/ClassroomDisplay';
+import { BrandLogoIcon } from './components/icons/BrandLogoIcon';
 import type {
   Student,
   AppUser,
@@ -13,8 +14,13 @@ import type {
   SheetTabCandidate,
   SheetTabOwnershipResult,
   SyncSheetCoursesResult,
+  SupportInquiry,
   UserNotification,
 } from './types';
+import type {
+  SubmitSupportInquiryPayload,
+  SubmitSupportInquiryResult,
+} from './components/SupportInquiryModal';
 import type { PreRegisteredStudent } from './studentList';
 import { createDemoSandboxSnapshot, type DemoSandboxSnapshot } from './utils/demoSandbox';
 import { getOrCreateStudentDeviceNonce, scrubQrUrlFromAddressBar } from './utils/qrSecurity';
@@ -137,7 +143,22 @@ const MainApp: React.FC = () => {
 
   const [isAuthenticated, setIsAuthenticated] = useState(() => Boolean(initialDemoSnapshot));
   const [isRestoringSession, setIsRestoringSession] = useState(() => !initialDemoSnapshot && !token);
+  const [introMinDone, setIntroMinDone] = useState(false);
+  const [splashDismissed, setSplashDismissed] = useState(false);
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setIntroMinDone(true), 750);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const isBootLoading = !introMinDone || isRestoringSession;
+
+  useEffect(() => {
+    if (isBootLoading || splashDismissed) return;
+    const fadeTimer = window.setTimeout(() => setSplashDismissed(true), 280);
+    return () => window.clearTimeout(fadeTimer);
+  }, [isBootLoading, splashDismissed]);
 
   // Always direct root URL opens to Main Access ('teacher' -> LoginView when unauthenticated),
   // reserving 'student' view strictly for QR scan links (?t=...) or active Kiosk sessions.
@@ -186,6 +207,9 @@ const MainApp: React.FC = () => {
   );
   const [userNotifications, setUserNotifications] = useState<UserNotification[]>(() =>
     initialDemoSnapshot ? initialDemoSnapshot.userNotifications : []
+  );
+  const [supportInquiries, setSupportInquiries] = useState<SupportInquiry[]>(() =>
+    initialDemoSnapshot ? initialDemoSnapshot.supportInquiries : []
   );
   const [activationNotice, setActivationNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(() =>
     testEmailParam === 'verified'
@@ -287,6 +311,7 @@ const MainApp: React.FC = () => {
     setAdminSessions([]);
     setAdminNotifications([]);
     setUserNotifications([]);
+    setSupportInquiries([]);
     setAttendanceList([]);
     setCourses([]);
     setActiveCourse('');
@@ -343,6 +368,7 @@ const MainApp: React.FC = () => {
     setAdminSessions(snap.sessions);
     setAdminNotifications(snap.adminNotifications);
     setUserNotifications(snap.userNotifications);
+    setSupportInquiries(snap.supportInquiries);
     setIntegrationType('google_sheets');
     setScriptUrl('https://script.google.com/macros/s/DEMO_SANDBOX_MODE/exec');
     setIsSheetScriptConfigured(true);
@@ -637,6 +663,9 @@ const MainApp: React.FC = () => {
       }
       if (Array.isArray(data.userNotifications)) {
         setUserNotifications(data.userNotifications);
+      }
+      if (Array.isArray(data.supportInquiries)) {
+        setSupportInquiries(data.supportInquiries);
       }
     } catch {
       // Ignore transient network errors
@@ -2035,6 +2064,168 @@ const MainApp: React.FC = () => {
     await apiFetch('/api/user/notifications', { method: 'DELETE' }).catch(() => { /* ignore */ });
   }, [apiFetch, isDemoMode]);
 
+  const handleSubmitSupportInquiry = useCallback(async (
+    payload: SubmitSupportInquiryPayload
+  ): Promise<SubmitSupportInquiryResult> => {
+    if (isDemoMode) {
+      const now = Date.now();
+      const refCode = `SUP-${Math.random().toString(16).slice(2, 8).toUpperCase()}`;
+      const newInquiry: SupportInquiry = {
+        id: `demo_inq_${now}`,
+        referenceCode: refCode,
+        senderName: payload.senderName.trim(),
+        senderContact: payload.senderContact.trim(),
+        senderRole: isAuthenticatedRef.current
+          ? currentUserRole
+          : payload.senderRole,
+        ...(isAuthenticatedRef.current && currentUserId ? { senderUserId: currentUserId } : {}),
+        ...(isAuthenticatedRef.current && currentAdminName ? { senderUsername: currentAdminName } : {}),
+        category: payload.category,
+        subject: payload.subject.trim(),
+        message: payload.message.trim(),
+        status: 'open',
+        read: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setSupportInquiries(prev => [newInquiry, ...prev]);
+      setDemoNotice(`Demo Sandbox: Inquiry ${refCode} delivered to Admin Inbox.`);
+      return {
+        success: true,
+        referenceCode: refCode,
+        message: `Your inquiry (${refCode}) has been delivered to the Admin Inbox (Demo Sandbox).`,
+      };
+    }
+
+    try {
+      const res = isAuthenticatedRef.current
+        ? await apiFetch('/api/support/inquiries', {
+            method: 'POST',
+            cache: 'no-store',
+            body: JSON.stringify(payload),
+          })
+        : await fetch('/api/support/inquiries', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'SmartAttendance',
+            },
+            body: JSON.stringify(payload),
+          });
+      const data = await readJsonSafe<{
+        success?: boolean;
+        message?: string;
+        error?: string;
+        inquiry?: { referenceCode?: string };
+      }>(res);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          message: data?.message || data?.error || 'Could not submit inquiry right now.',
+        };
+      }
+      if (isAuthenticatedRef.current && currentUserRole === 'admin') {
+        void syncAllCloudState();
+      }
+      return {
+        success: true,
+        referenceCode: data.inquiry?.referenceCode,
+        message: data.message || 'Your message has been delivered to the Admin Inbox.',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Network error while sending your message. Please try again.',
+      };
+    }
+  }, [apiFetch, currentAdminName, currentUserId, currentUserRole, isDemoMode, syncAllCloudState]);
+
+  const handleUpdateSupportInquiry = useCallback(async (
+    inquiryId: string,
+    patch: { read?: boolean; status?: 'open' | 'resolved'; adminReply?: string }
+  ): Promise<{ success: boolean; error?: string }> => {
+    const now = Date.now();
+    if (isDemoMode) {
+      let repliedTarget: SupportInquiry | null = null;
+      setSupportInquiries(prev =>
+        prev.map(item => {
+          if (item.id !== inquiryId) return item;
+          const cleanReply = typeof patch.adminReply === 'string' ? patch.adminReply.trim() : undefined;
+          const updated: SupportInquiry = {
+            ...item,
+            read: typeof patch.read === 'boolean' ? patch.read : true,
+            status: cleanReply ? 'resolved' : (patch.status || item.status),
+            updatedAt: now,
+            ...(cleanReply
+              ? {
+                  adminReply: cleanReply,
+                  repliedAt: now,
+                  repliedBy: currentAdminName || 'admin',
+                }
+              : {}),
+          };
+          if (cleanReply && item.senderUserId) {
+            repliedTarget = updated;
+          }
+          return updated;
+        })
+      );
+      if (repliedTarget) {
+        const target = repliedTarget as SupportInquiry;
+        setUserNotifications(prev => [
+          {
+            id: `demo_unotif_reply_${now}`,
+            userId: target.senderUserId || currentUserId || 'admin',
+            type: 'support_reply',
+            title: `Admin Reply (${target.referenceCode})`,
+            message: `Re: "${target.subject}" — ${target.adminReply}`,
+            createdAt: now,
+            read: false,
+          },
+          ...prev,
+        ]);
+      }
+      return { success: true };
+    }
+
+    try {
+      const res = await apiFetch(`/api/admin/support-inquiries/${encodeURIComponent(inquiryId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      const data = await readJsonSafe<{
+        success?: boolean;
+        inquiry?: SupportInquiry;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data?.success || !data.inquiry) {
+        return { success: false, error: data?.error || 'Failed to update inquiry.' };
+      }
+      setSupportInquiries(prev => prev.map(item => (item.id === inquiryId ? data.inquiry! : item)));
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Network error updating support inquiry.' };
+    }
+  }, [apiFetch, currentAdminName, currentUserId, isDemoMode]);
+
+  const handleDeleteSupportInquiry = useCallback(async (inquiryId: string) => {
+    setSupportInquiries(prev => prev.filter(item => item.id !== inquiryId));
+    if (isDemoMode) return;
+    await apiFetch(`/api/admin/support-inquiries/${encodeURIComponent(inquiryId)}`, {
+      method: 'DELETE',
+    }).catch(() => { /* ignore */ });
+  }, [apiFetch, isDemoMode]);
+
+  const handleClearResolvedSupportInquiries = useCallback(async () => {
+    setSupportInquiries(prev => prev.filter(item => item.status !== 'resolved'));
+    if (isDemoMode) return;
+    await apiFetch('/api/admin/support-inquiries?scope=resolved', {
+      method: 'DELETE',
+    }).catch(() => { /* ignore */ });
+  }, [apiFetch, isDemoMode]);
+
   const handleNewSession = useCallback(async () => {
     setAttendanceList([]);
     if (isDemoMode) {
@@ -2818,17 +3009,15 @@ const MainApp: React.FC = () => {
               onClearUserNotifications={handleClearUserNotifications}
               onSendTestAdminEmail={sendTestAdminEmail}
               onRequestAccountDeletion={handleRequestAccountDeletion}
+              supportInquiries={supportInquiries}
+              onSubmitSupportInquiry={handleSubmitSupportInquiry}
+              onUpdateSupportInquiry={handleUpdateSupportInquiry}
+              onDeleteSupportInquiry={handleDeleteSupportInquiry}
+              onClearResolvedSupportInquiries={handleClearResolvedSupportInquiries}
               onIssueQrToken={handleIssueQrToken}
             />
           </div>
-        ) : isRestoringSession ? (
-          <div className="flex-1 flex items-center justify-center p-6">
-            <div className="flex flex-col items-center gap-3 bg-white px-8 py-6 rounded-3xl shadow-sm border border-gray-100">
-              <div className="w-8 h-8 border-4 border-brand-primary border-t-transparent rounded-full animate-spin" />
-              <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">Restoring Session...</p>
-            </div>
-          </div>
-        ) : (
+        ) : isRestoringSession ? null : (
           <LoginView
             onLogin={handleLogin}
             onSignUp={handleSignUp}
@@ -2839,6 +3028,7 @@ const MainApp: React.FC = () => {
             onSetupAdmin={handleSetupAdmin}
             activationNotice={activationNotice}
             onDismissActivationNotice={() => setActivationNotice(null)}
+            onSubmitSupportInquiry={handleSubmitSupportInquiry}
           />
         )
       ) : (
@@ -2875,7 +3065,37 @@ const MainApp: React.FC = () => {
               knownStudents={isKioskMode || isDemoMode ? knownStudents : []}
               onSessionScanned={handleSessionScanned}
               onSwitchToTeacher={handleSwitchToTeacher}
+              onSubmitSupportInquiry={handleSubmitSupportInquiry}
             />
+          </div>
+        </div>
+      )}
+
+      {!splashDismissed && (
+        <div
+          aria-live="polite"
+          aria-label="Loading Smart Attendance"
+          className={`fixed inset-0 z-[300] flex items-center justify-center bg-gray-100 p-6 transition-opacity duration-300 ${
+            isBootLoading ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="flex flex-col items-center text-center">
+            <div className="relative w-[76px] h-[76px] flex items-center justify-center mb-5">
+              <div className="animate-splash-ring absolute inset-0 rounded-[22px] border-2 border-brand-primary/45" />
+              <div className="relative w-[68px] h-[68px] rounded-[18px] bg-gradient-to-br from-brand-primary to-brand-secondary text-white flex items-center justify-center shadow-xl shadow-brand-primary/35 overflow-hidden">
+                <BrandLogoIcon className="w-9 h-9" />
+                <div className="animate-qr-scan-beam absolute left-2 right-2 h-0.5 bg-white/85 rounded-full shadow-[0_0_8px_rgba(255,255,255,0.9)]" />
+              </div>
+            </div>
+            <p className="text-[15px] font-black tracking-tight text-gray-900">
+              SMART ATTENDANCE
+            </p>
+            <div className="w-36 h-1 bg-gray-200 rounded-full overflow-hidden mt-3.5">
+              <div className="animate-splash-progress w-[45%] h-full rounded-full bg-gradient-to-r from-brand-primary to-brand-secondary" />
+            </div>
+            <p className="text-[10px] font-bold tracking-[0.2em] uppercase text-gray-400 mt-3">
+              {isRestoringSession ? 'Restoring Session' : 'Loading Workspace'}
+            </p>
           </div>
         </div>
       )}
