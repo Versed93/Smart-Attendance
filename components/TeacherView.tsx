@@ -141,6 +141,7 @@ interface TeacherViewProps {
   onClearTeacherHistory?: () => void;
   registeredUsers?: AppUser[];
   adminSessions?: AdminSessionActivity[];
+  currentSessionId?: string;
   adminNotifications?: AdminNotification[];
   userNotifications?: UserNotification[];
   adminEmail?: string;
@@ -165,7 +166,15 @@ interface TeacherViewProps {
     newPassword: string;
     activateAccount?: boolean;
   }) => Promise<{ success: boolean; error?: string }>;
+  onSignOutUser?: (userId: string) => Promise<void> | void;
+  onClearUserStatus?: (userId: string) => Promise<void> | void;
+  onSignOutUsersByStatus?: (statusGroup: 'online' | 'idle') => Promise<void> | void;
+  onClearUsersStatusByStatus?: (statusGroup: 'online' | 'idle' | 'signed_out') => Promise<void> | void;
+  onDeleteUsersByStatus?: (statusGroup: 'pending' | 'approved_pending_pin') => Promise<void> | void;
   onRevokeSession?: (sessionId: string) => Promise<void> | void;
+  onClearSession?: (sessionId: string) => Promise<void> | void;
+  onRevokeSessionsByStatus?: (statusGroup: 'online' | 'idle') => Promise<void> | void;
+  onClearSessionsByStatus?: (statusGroup: 'online' | 'idle' | 'signed_out') => Promise<void> | void;
   onClearInactiveSessions?: () => Promise<void> | void;
   onMarkNotificationRead?: (notifId: string) => Promise<void> | void;
   onMarkAllNotificationsRead?: () => Promise<void> | void;
@@ -258,6 +267,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onClearTeacherHistory,
   registeredUsers = [],
   adminSessions = [],
+  currentSessionId = '',
   adminNotifications = [],
   userNotifications = [],
   adminEmail = '',
@@ -266,7 +276,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onActivateUser,
   onResendActivationEmail,
   onResetUserPassword,
+  onSignOutUser,
+  onClearUserStatus,
+  onSignOutUsersByStatus,
+  onClearUsersStatusByStatus,
+  onDeleteUsersByStatus,
   onRevokeSession,
+  onClearSession,
+  onRevokeSessionsByStatus,
+  onClearSessionsByStatus,
   onClearInactiveSessions,
   onMarkNotificationRead,
   onMarkAllNotificationsRead,
@@ -462,6 +480,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     | { type: 'clear-list' }
     | { type: 'clear-history' }
     | { type: 'delete-user'; id: string; username: string; email?: string }
+    | { type: 'delete-users-by-status'; statusGroup: 'pending' | 'approved_pending_pin'; count: number; label: string }
     | { type: 'delete-course'; id: string; courseName: string }
     | null
   >(null);
@@ -1458,6 +1477,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       } else if (pendingDeleteAction.type === 'delete-user') {
           void onDeleteUser?.(pendingDeleteAction.id);
           showToast('success', `Removed user account "${pendingDeleteAction.username}".`);
+      } else if (pendingDeleteAction.type === 'delete-users-by-status') {
+          void onDeleteUsersByStatus?.(pendingDeleteAction.statusGroup);
+          showToast('success', `Cleared ${pendingDeleteAction.count} ${pendingDeleteAction.label.toLowerCase()} account${pendingDeleteAction.count === 1 ? '' : 's'}.`);
       } else if (pendingDeleteAction.type === 'delete-course') {
           void onDeleteCourse?.(pendingDeleteAction.id);
           showToast('success', `Removed course tab "${pendingDeleteAction.courseName}".`);
@@ -4017,6 +4039,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                    pendingDeleteAction.type === 'bulk' ? `Delete ${pendingDeleteAction.count} Students?` :
                    pendingDeleteAction.type === 'clear-list' ? 'Clear Student List?' :
                    pendingDeleteAction.type === 'delete-user' ? 'Remove User Account?' :
+                   pendingDeleteAction.type === 'delete-users-by-status' ? `Clear ${pendingDeleteAction.count} ${pendingDeleteAction.label} Account${pendingDeleteAction.count === 1 ? '' : 's'}?` :
                    pendingDeleteAction.type === 'delete-course' ? 'Remove Subject Tab?' :
                    'Clear Scan History?'}
                 </h2>
@@ -4025,6 +4048,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                    pendingDeleteAction.type === 'bulk' ? `Remove ${pendingDeleteAction.count} selected student(s) from the Student List?` :
                    pendingDeleteAction.type === 'clear-list' ? 'This will remove all students from the known Student List. This cannot be undone.' :
                    pendingDeleteAction.type === 'delete-user' ? `Permanently remove user "${pendingDeleteAction.username}"${pendingDeleteAction.email ? ` (${pendingDeleteAction.email})` : ''} and revoke any active login sessions?` :
+                   pendingDeleteAction.type === 'delete-users-by-status' ? `Permanently remove all ${pendingDeleteAction.count} "${pendingDeleteAction.label}" signup account${pendingDeleteAction.count === 1 ? '' : 's'}? Active accounts are not affected.` :
                    pendingDeleteAction.type === 'delete-course' ? `Remove subject "${pendingDeleteAction.courseName}" from the course tabs? (Existing Google Sheet data is preserved.)` :
                    'This will remove all saved scan history records across all devices.'}
                 </p>
@@ -5236,231 +5260,607 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   );
                 })()}
 
-                {adminPanelTab === 'activity' && (
-                  <div className="space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
-                      <span>Showing active and recent logins across all browsers &amp; devices (auto-syncs every 6s)</span>
-                      {adminSessions.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void onClearInactiveSessions?.()}
-                          className="self-start sm:self-auto text-[10px] text-gray-600 bg-gray-100 hover:bg-gray-200 px-3 py-1.5 rounded-lg uppercase tracking-wider transition-all"
-                        >
-                          Clear Signed-Out
-                        </button>
-                      )}
-                    </div>
-                    {adminSessions.length === 0 ? (
-                      <div className="bg-gray-50 rounded-2xl p-4 text-center text-xs font-bold text-gray-400">
-                        No active user sessions recorded yet.
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        {adminSessions.slice(0, 12).map((session) => {
-                          const lastSeenMs = session.lastActiveTime || session.loginTime || 0;
-                          const isOnline = session.status === 'active' && nowMs - lastSeenMs <= ONLINE_THRESHOLD_MS;
-                          const isIdle = session.status === 'active' && !isOnline;
-                          return (
-                            <div
-                              key={session.id}
-                              className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                                isOnline ? 'bg-emerald-50/40 border-emerald-200' : 'bg-gray-50 border-gray-100'
-                              }`}
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span
-                                    className={`w-2 h-2 rounded-full shrink-0 ${
-                                      isOnline ? 'bg-emerald-500 animate-pulse' : isIdle ? 'bg-amber-400' : 'bg-gray-300'
-                                    }`}
-                                  ></span>
-                                  <span className="font-black text-xs text-gray-900 truncate">{session.adminName}</span>
-                                  <span
-                                    className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${
-                                      isOnline
-                                        ? 'bg-emerald-100 text-emerald-700'
-                                        : isIdle
-                                          ? 'bg-amber-100 text-amber-700'
-                                          : 'bg-gray-200 text-gray-600'
-                                    }`}
-                                  >
-                                    {isOnline ? 'Online' : isIdle ? 'Idle' : 'Signed Out'}
-                                  </span>
-                                </div>
-                                <p className="text-[10px] font-bold text-gray-500 truncate mt-1">
-                                  {session.device || 'Unknown Device'}{session.currentAction ? ` • ${session.currentAction}` : ''}
-                                </p>
-                                <p className="text-[10px] font-bold text-gray-400 mt-0.5 tabular-nums">
-                                  Active: {lastSeenMs ? new Date(lastSeenMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'} • {session.date || '-'}
-                                </p>
-                              </div>
-                              {session.status === 'active' && session.adminName.toLowerCase() !== 'admin' && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void onRevokeSession?.(session.id);
-                                    showToast('success', `Signed out ${session.adminName} session.`);
-                                  }}
-                                  className="shrink-0 text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
-                                >
-                                  Force Exit
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
+                {adminPanelTab === 'activity' && (() => {
+                  const sortedSessions = [...adminSessions].sort(
+                    (a, b) => (b.lastActiveTime || b.loginTime || 0) - (a.lastActiveTime || a.loginTime || 0)
+                  );
+                  const onlineList = sortedSessions.filter(
+                    s => s.status === 'active' && nowMs - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_THRESHOLD_MS
+                  );
+                  const idleList = sortedSessions.filter(
+                    s => s.status === 'active' && nowMs - (s.lastActiveTime || s.loginTime || 0) > ONLINE_THRESHOLD_MS
+                  );
+                  const signedOutList = sortedSessions.filter(s => s.status === 'signed_out');
+                  const isSelfSession = (session: AdminSessionActivity) =>
+                    Boolean(currentSessionId && session.id === currentSessionId);
 
-                {adminPanelTab === 'users' && (
-                  <div className="space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
-                      <span>Admin-only User Directory • Approve pending accounts before sign-in or remove users for safety</span>
-                      <span className="text-[10px] text-gray-400 uppercase">{registeredUsers.length} Registered Account{registeredUsers.length === 1 ? '' : 's'}</span>
-                    </div>
-                    <div className="space-y-2.5">
-                      {registeredUsers.map((user) => {
-                        const isBuiltInAdmin = user.role === 'admin' || user.username.toLowerCase() === 'admin';
-                        const isPendingApproval = user.status === 'pending' && !isBuiltInAdmin;
-                        const isAwaitingPin = user.status === 'approved_pending_pin' && !isBuiltInAdmin;
-                        const isUserOnline = adminSessions.some(
-                          s =>
-                            s.adminName.toLowerCase() === user.username.toLowerCase() &&
-                            s.status === 'active' &&
-                            nowMs - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_THRESHOLD_MS
-                        );
+                  const activitySections: Array<{
+                    key: 'online' | 'idle' | 'signed_out';
+                    title: string;
+                    emptyText: string;
+                    sessions: AdminSessionActivity[];
+                    dotClass: string;
+                    badgeClass: string;
+                    cardClass: string;
+                    sectionBgClass: string;
+                    statusLabel: string;
+                  }> = [
+                    {
+                      key: 'online',
+                      title: 'Online',
+                      emptyText: 'No accounts currently online.',
+                      sessions: onlineList,
+                      dotClass: 'bg-emerald-500 animate-pulse',
+                      badgeClass: 'bg-emerald-100 text-emerald-700',
+                      cardClass: 'bg-white border-emerald-200',
+                      sectionBgClass: 'bg-emerald-50/40 border-emerald-100',
+                      statusLabel: 'Online',
+                    },
+                    {
+                      key: 'idle',
+                      title: 'Idle',
+                      emptyText: 'No idle sessions.',
+                      sessions: idleList,
+                      dotClass: 'bg-amber-400',
+                      badgeClass: 'bg-amber-100 text-amber-700',
+                      cardClass: 'bg-white border-amber-200',
+                      sectionBgClass: 'bg-amber-50/40 border-amber-100',
+                      statusLabel: 'Idle',
+                    },
+                    {
+                      key: 'signed_out',
+                      title: 'Signed Out',
+                      emptyText: 'No signed-out session logs.',
+                      sessions: signedOutList,
+                      dotClass: 'bg-gray-400',
+                      badgeClass: 'bg-gray-200 text-gray-600',
+                      cardClass: 'bg-white border-gray-200',
+                      sectionBgClass: 'bg-gray-50/80 border-gray-200',
+                      statusLabel: 'Signed Out',
+                    },
+                  ];
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
+                        <span>Grouped by live status across browsers &amp; devices (auto-syncs every 6s)</span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            {onlineList.length} Online
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                            {idleList.length} Idle
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 border border-gray-200">
+                            {signedOutList.length} Signed Out
+                          </span>
+                        </div>
+                      </div>
+
+                      {activitySections.map((section) => {
+                        const actionEligibleCount =
+                          section.key === 'signed_out'
+                            ? section.sessions.length
+                            : section.sessions.filter(s => !isSelfSession(s)).length;
 
                         return (
                           <div
-                            key={user.id}
-                            className="p-3.5 bg-gray-50 rounded-2xl border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            key={section.key}
+                            className={`rounded-2xl border p-3.5 sm:p-4 space-y-3 ${section.sectionBgClass}`}
                           >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span className="font-black text-xs text-gray-900">{user.username}</span>
-                                <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${isBuiltInAdmin ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-200 text-gray-700'}`}>
-                                  {isBuiltInAdmin ? 'Admin' : 'Lecturer'}
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${section.dotClass}`}></span>
+                                <h3 className="text-xs font-black uppercase tracking-wider text-gray-800">
+                                  {section.title}
+                                </h3>
+                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${section.badgeClass}`}>
+                                  {section.sessions.length}
                                 </span>
-                                <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${
-                                  isPendingApproval
-                                    ? 'bg-amber-100 text-amber-700'
-                                    : isAwaitingPin
-                                      ? 'bg-indigo-100 text-indigo-700'
-                                      : 'bg-emerald-100 text-emerald-700'
-                                }`}>
-                                  {isPendingApproval ? 'Pending Approval' : isAwaitingPin ? 'Approved · PIN Sent' : 'Active'}
-                                </span>
-                                {isUserOnline && (
-                                  <span className="inline-flex items-center gap-1 text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                                    Online
-                                  </span>
-                                )}
                               </div>
-                              <p className="text-[11px] font-bold text-gray-500 truncate mt-1">
-                                {user.email || 'No email provided'}
-                              </p>
-                              <p className="text-[10px] font-bold text-gray-400 mt-0.5">
-                                {user.lastLoginAt
-                                  ? `Last login: ${new Date(user.lastLoginAt).toLocaleString()}`
-                                  : user.createdAt
-                                    ? `Registered: ${new Date(user.createdAt).toLocaleString()}`
-                                    : 'System Account'}
-                              </p>
+
+                              {actionEligibleCount > 0 && (
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  {(section.key === 'online' || section.key === 'idle') && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void onRevokeSessionsByStatus?.(section.key as 'online' | 'idle');
+                                        showToast('success', `Signed out all ${section.title.toLowerCase()} accounts.`);
+                                      }}
+                                      className="text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1 rounded-lg uppercase tracking-wider transition-all"
+                                    >
+                                      Sign Out All
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (section.key === 'signed_out' && !onClearSessionsByStatus) {
+                                        void onClearInactiveSessions?.();
+                                      } else {
+                                        void onClearSessionsByStatus?.(section.key);
+                                      }
+                                      showToast('success', `Cleared ${section.title.toLowerCase()} status entries.`);
+                                    }}
+                                    className="text-[10px] font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 px-2.5 py-1 rounded-lg uppercase tracking-wider transition-all"
+                                  >
+                                    Clear {section.title}
+                                  </button>
+                                </div>
+                              )}
                             </div>
 
-                            {!isBuiltInAdmin ? (
-                              <div className="flex items-center gap-2 flex-wrap shrink-0">
-                                {isPendingApproval && (
-                                  <button
-                                    type="button"
-                                    disabled={approvingUserId === user.id}
-                                    onClick={async () => {
-                                      if (!onActivateUser) return;
-                                      setApprovingUserId(user.id);
-                                      try {
-                                        const res = await onActivateUser(user.id);
-                                        if (res && res.success === false) {
-                                          showToast('error', res.error || 'Could not approve user.');
-                                        } else if (res && res.emailSent) {
-                                          showToast('success', `Approved "${user.username}". Activation PIN sent to ${res.email || user.email}.`);
-                                        } else if (res && res.pin) {
-                                          await navigator.clipboard?.writeText(res.pin).catch(() => {});
-                                          showToast('success', `Approved "${user.username}". Email service unavailable — Activation PIN: ${res.pin} (copied).`);
-                                        } else {
-                                          showToast('success', `Approved "${user.username}".`);
-                                        }
-                                      } finally {
-                                        setApprovingUserId(null);
-                                      }
-                                    }}
-                                    className="text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
-                                  >
-                                    {approvingUserId === user.id ? 'Approving...' : 'Approve'}
-                                  </button>
-                                )}
-                                {isAwaitingPin && (
-                                  <button
-                                    type="button"
-                                    disabled={approvingUserId === user.id}
-                                    onClick={async () => {
-                                      if (!onResendActivationEmail) return;
-                                      setApprovingUserId(user.id);
-                                      try {
-                                        const res = await onResendActivationEmail(user);
-                                        if (res.sent) {
-                                          showToast('success', `New Activation PIN emailed to ${res.email || user.email}.`);
-                                        } else if (res.pin) {
-                                          await navigator.clipboard?.writeText(res.pin).catch(() => {});
-                                          showToast('success', `Email service unavailable — New Activation PIN: ${res.pin} (copied).`);
-                                        } else {
-                                          showToast('error', res.error || 'Could not resend Activation PIN.');
-                                        }
-                                      } finally {
-                                        setApprovingUserId(null);
-                                      }
-                                    }}
-                                    className="text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
-                                  >
-                                    {approvingUserId === user.id ? 'Sending...' : 'Resend PIN'}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setResetPasswordModal({
-                                      user,
-                                      newPassword: '',
-                                      activateAccount: (user.status || 'active') !== 'active',
-                                      isSaving: false,
-                                    })
-                                  }
-                                  className="text-[10px] font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
-                                  title={`Reset password for ${user.username}`}
-                                >
-                                  Reset Password
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setPendingDeleteAction({ type: 'delete-user', id: user.id, username: user.username, email: user.email })}
-                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
-                                  title={`Remove user ${user.username}`}
-                                >
-                                  <TrashIcon className="w-3.5 h-3.5" />
-                                  Remove
-                                </button>
+                            {section.sessions.length === 0 ? (
+                              <div className="bg-white/70 border border-dashed border-gray-200 rounded-xl px-3 py-3 text-center text-[11px] font-bold text-gray-400">
+                                {section.emptyText}
                               </div>
                             ) : (
-                              <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider shrink-0">Protected Admin</span>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                {section.sessions.map((session) => {
+                                  const lastSeenMs = session.lastActiveTime || session.loginTime || 0;
+                                  const isSelf = isSelfSession(session);
+                                  return (
+                                    <div
+                                      key={session.id}
+                                      className={`p-3 rounded-xl border flex items-center justify-between gap-2.5 ${section.cardClass}`}
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span className={`w-2 h-2 rounded-full shrink-0 ${section.dotClass}`}></span>
+                                          <span className="font-black text-xs text-gray-900 truncate">{session.adminName}</span>
+                                          <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${section.badgeClass}`}>
+                                            {section.statusLabel}
+                                          </span>
+                                          {isSelf && (
+                                            <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                              This Device
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="text-[10px] font-bold text-gray-500 truncate mt-1">
+                                          {session.device || 'Unknown Device'}{session.currentAction ? ` • ${session.currentAction}` : ''}
+                                        </p>
+                                        <p className="text-[10px] font-bold text-gray-400 mt-0.5 tabular-nums">
+                                          Active: {lastSeenMs ? new Date(lastSeenMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'} • {session.date || '-'}
+                                        </p>
+                                      </div>
+
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        {!isSelf && section.key !== 'signed_out' && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              void onRevokeSession?.(session.id);
+                                              showToast('success', `Signed out ${session.adminName}.`);
+                                            }}
+                                            className="text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2 py-1.5 rounded-lg uppercase transition-all"
+                                          >
+                                            Sign Out
+                                          </button>
+                                        )}
+                                        {!isSelf && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              void onClearSession?.(session.id);
+                                              showToast('success', `Cleared ${session.adminName} status.`);
+                                            }}
+                                            className="text-[10px] font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 border border-gray-200 px-2 py-1.5 rounded-lg uppercase transition-all"
+                                          >
+                                            Clear
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
                             )}
                           </div>
                         );
                       })}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
+
+                {adminPanelTab === 'users' && (() => {
+                  type UserBucketKey = 'online' | 'idle' | 'signed_out' | 'pending' | 'approved_pending_pin';
+                  interface UserEntry {
+                    user: AppUser;
+                    isBuiltInAdmin: boolean;
+                    isSelf: boolean;
+                    userSessions: AdminSessionActivity[];
+                    latestSession?: AdminSessionActivity;
+                  }
+
+                  const buildUserEntry = (user: AppUser): UserEntry => {
+                    const isBuiltInAdmin = user.role === 'admin' || user.username.toLowerCase() === 'admin';
+                    const isSelf = Boolean(currentUserId && user.id === currentUserId);
+                    const cleanName = user.username.trim().toLowerCase();
+                    const userSessions = adminSessions
+                      .filter(s => s.adminName.trim().toLowerCase() === cleanName)
+                      .sort((a, b) => (b.lastActiveTime || b.loginTime || 0) - (a.lastActiveTime || a.loginTime || 0));
+                    return {
+                      user,
+                      isBuiltInAdmin,
+                      isSelf,
+                      userSessions,
+                      latestSession: userSessions[0],
+                    };
+                  };
+
+                  const buckets: Record<UserBucketKey, UserEntry[]> = {
+                    online: [],
+                    idle: [],
+                    signed_out: [],
+                    pending: [],
+                    approved_pending_pin: [],
+                  };
+
+                  registeredUsers.forEach((user) => {
+                    const entry = buildUserEntry(user);
+                    if (!entry.isBuiltInAdmin && user.status === 'pending') {
+                      buckets.pending.push(entry);
+                      return;
+                    }
+                    if (!entry.isBuiltInAdmin && user.status === 'approved_pending_pin') {
+                      buckets.approved_pending_pin.push(entry);
+                      return;
+                    }
+                    const hasOnline = entry.userSessions.some(
+                      s => s.status === 'active' && nowMs - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_THRESHOLD_MS
+                    );
+                    if (hasOnline) {
+                      buckets.online.push(entry);
+                      return;
+                    }
+                    const hasIdle = entry.userSessions.some(
+                      s => s.status === 'active' && nowMs - (s.lastActiveTime || s.loginTime || 0) > ONLINE_THRESHOLD_MS
+                    );
+                    if (hasIdle) {
+                      buckets.idle.push(entry);
+                      return;
+                    }
+                    buckets.signed_out.push(entry);
+                  });
+
+                  const userSections: Array<{
+                    key: UserBucketKey;
+                    title: string;
+                    emptyText: string;
+                    entries: UserEntry[];
+                    dotClass: string;
+                    badgeClass: string;
+                    cardClass: string;
+                    sectionBgClass: string;
+                    statusLabel: string;
+                  }> = [
+                    {
+                      key: 'online',
+                      title: 'Online',
+                      emptyText: 'No accounts currently online.',
+                      entries: buckets.online,
+                      dotClass: 'bg-emerald-500 animate-pulse',
+                      badgeClass: 'bg-emerald-100 text-emerald-700',
+                      cardClass: 'bg-white border-emerald-200',
+                      sectionBgClass: 'bg-emerald-50/40 border-emerald-100',
+                      statusLabel: 'Online',
+                    },
+                    {
+                      key: 'idle',
+                      title: 'Idle',
+                      emptyText: 'No idle user accounts.',
+                      entries: buckets.idle,
+                      dotClass: 'bg-amber-400',
+                      badgeClass: 'bg-amber-100 text-amber-700',
+                      cardClass: 'bg-white border-amber-200',
+                      sectionBgClass: 'bg-amber-50/40 border-amber-100',
+                      statusLabel: 'Idle',
+                    },
+                    {
+                      key: 'signed_out',
+                      title: 'Signed Out',
+                      emptyText: 'No signed-out active accounts.',
+                      entries: buckets.signed_out,
+                      dotClass: 'bg-gray-400',
+                      badgeClass: 'bg-gray-200 text-gray-600',
+                      cardClass: 'bg-white border-gray-200',
+                      sectionBgClass: 'bg-gray-50/80 border-gray-200',
+                      statusLabel: 'Signed Out',
+                    },
+                    {
+                      key: 'pending',
+                      title: 'Pending Approval',
+                      emptyText: 'No accounts waiting for approval.',
+                      entries: buckets.pending,
+                      dotClass: 'bg-orange-500',
+                      badgeClass: 'bg-orange-100 text-orange-700',
+                      cardClass: 'bg-white border-orange-200',
+                      sectionBgClass: 'bg-orange-50/40 border-orange-100',
+                      statusLabel: 'Pending Approval',
+                    },
+                    {
+                      key: 'approved_pending_pin',
+                      title: 'Approved · PIN Sent',
+                      emptyText: 'No accounts awaiting PIN activation.',
+                      entries: buckets.approved_pending_pin,
+                      dotClass: 'bg-indigo-500',
+                      badgeClass: 'bg-indigo-100 text-indigo-700',
+                      cardClass: 'bg-white border-indigo-200',
+                      sectionBgClass: 'bg-indigo-50/40 border-indigo-100',
+                      statusLabel: 'PIN Sent',
+                    },
+                  ];
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-bold text-gray-500">
+                        <span>Admin-only User Directory • Grouped by live presence &amp; approval status ({registeredUsers.length} total)</span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            {buckets.online.length} Online
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                            {buckets.idle.length} Idle
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 border border-gray-200">
+                            {buckets.signed_out.length} Signed Out
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-orange-50 text-orange-700 border border-orange-200">
+                            {buckets.pending.length} Pending
+                          </span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            {buckets.approved_pending_pin.length} PIN Sent
+                          </span>
+                        </div>
+                      </div>
+
+                      {userSections.map((section) => {
+                        const manageableEntries = section.entries.filter(e => !e.isBuiltInAdmin && !e.isSelf);
+                        const hasClearableSessionLogs =
+                          section.key === 'online' || section.key === 'idle'
+                            ? manageableEntries.length > 0
+                            : section.key === 'signed_out'
+                              ? manageableEntries.some(e => e.userSessions.length > 0)
+                              : false;
+
+                        return (
+                          <div
+                            key={section.key}
+                            className={`rounded-2xl border p-3.5 sm:p-4 space-y-3 ${section.sectionBgClass}`}
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${section.dotClass}`}></span>
+                                <h3 className="text-xs font-black uppercase tracking-wider text-gray-800">
+                                  {section.title}
+                                </h3>
+                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${section.badgeClass}`}>
+                                  {section.entries.length}
+                                </span>
+                              </div>
+
+                              {manageableEntries.length > 0 && (
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  {(section.key === 'online' || section.key === 'idle') && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void onSignOutUsersByStatus?.(section.key as 'online' | 'idle');
+                                        showToast('success', `Signed out all ${section.title.toLowerCase()} user accounts.`);
+                                      }}
+                                      className="text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1 rounded-lg uppercase tracking-wider transition-all"
+                                    >
+                                      Sign Out All
+                                    </button>
+                                  )}
+                                  {hasClearableSessionLogs && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void onClearUsersStatusByStatus?.(section.key as 'online' | 'idle' | 'signed_out');
+                                        showToast('success', `Cleared ${section.title.toLowerCase()} status entries.`);
+                                      }}
+                                      className="text-[10px] font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 px-2.5 py-1 rounded-lg uppercase tracking-wider transition-all"
+                                    >
+                                      Clear {section.title}
+                                    </button>
+                                  )}
+                                  {(section.key === 'pending' || section.key === 'approved_pending_pin') && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPendingDeleteAction({
+                                          type: 'delete-users-by-status',
+                                          statusGroup: section.key as 'pending' | 'approved_pending_pin',
+                                          count: manageableEntries.length,
+                                          label: section.title,
+                                        })
+                                      }
+                                      className="text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1 rounded-lg uppercase tracking-wider transition-all"
+                                    >
+                                      Clear {section.key === 'pending' ? 'Pending' : 'PIN Sent'}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            {section.entries.length === 0 ? (
+                              <div className="bg-white/70 border border-dashed border-gray-200 rounded-xl px-3 py-3 text-center text-[11px] font-bold text-gray-400">
+                                {section.emptyText}
+                              </div>
+                            ) : (
+                              <div className="space-y-2.5">
+                                {section.entries.map(({ user, isBuiltInAdmin, isSelf, userSessions, latestSession }) => {
+                                  const isPendingApproval = section.key === 'pending';
+                                  const isAwaitingPin = section.key === 'approved_pending_pin';
+                                  const isOnlineOrIdle = section.key === 'online' || section.key === 'idle';
+                                  const canClearStatus =
+                                    !isBuiltInAdmin &&
+                                    !isSelf &&
+                                    (isOnlineOrIdle || (section.key === 'signed_out' && userSessions.length > 0));
+
+                                  return (
+                                    <div
+                                      key={user.id}
+                                      className={`p-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${section.cardClass}`}
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                          <span className={`w-2 h-2 rounded-full shrink-0 ${section.dotClass}`}></span>
+                                          <span className="font-black text-xs text-gray-900">{user.username}</span>
+                                          <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${isBuiltInAdmin ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-200 text-gray-700'}`}>
+                                            {isBuiltInAdmin ? 'Admin' : 'Lecturer'}
+                                          </span>
+                                          <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded-full ${section.badgeClass}`}>
+                                            {section.statusLabel}
+                                          </span>
+                                          {isSelf && (
+                                            <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                              This Account
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="text-[11px] font-bold text-gray-500 truncate mt-1">
+                                          {user.email || 'No email provided'}
+                                          {latestSession?.device ? ` • ${latestSession.device}` : ''}
+                                        </p>
+                                        <p className="text-[10px] font-bold text-gray-400 mt-0.5 tabular-nums">
+                                          {latestSession?.lastActiveTime
+                                            ? `Session seen: ${new Date(latestSession.lastActiveTime).toLocaleString()}`
+                                            : user.lastLoginAt
+                                              ? `Last login: ${new Date(user.lastLoginAt).toLocaleString()}`
+                                              : user.createdAt
+                                                ? `Registered: ${new Date(user.createdAt).toLocaleString()}`
+                                                : 'System Account'}
+                                        </p>
+                                      </div>
+
+                                      {!isBuiltInAdmin && !isSelf ? (
+                                        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                          {isOnlineOrIdle && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                void onSignOutUser?.(user.id);
+                                                showToast('success', `Signed out ${user.username}.`);
+                                              }}
+                                              className="text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
+                                              title={`Sign out ${user.username} across all devices`}
+                                            >
+                                              Sign Out
+                                            </button>
+                                          )}
+                                          {canClearStatus && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                void onClearUserStatus?.(user.id);
+                                                showToast('success', `Cleared ${user.username} session status.`);
+                                              }}
+                                              className="text-[10px] font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 border border-gray-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
+                                              title={`Clear session status logs for ${user.username}`}
+                                            >
+                                              Clear
+                                            </button>
+                                          )}
+                                          {isPendingApproval && (
+                                            <button
+                                              type="button"
+                                              disabled={approvingUserId === user.id}
+                                              onClick={async () => {
+                                                if (!onActivateUser) return;
+                                                setApprovingUserId(user.id);
+                                                try {
+                                                  const res = await onActivateUser(user.id);
+                                                  if (res && res.success === false) {
+                                                    showToast('error', res.error || 'Could not approve user.');
+                                                  } else if (res && res.emailSent) {
+                                                    showToast('success', `Approved "${user.username}". Activation PIN sent to ${res.email || user.email}.`);
+                                                  } else if (res && res.pin) {
+                                                    await navigator.clipboard?.writeText(res.pin).catch(() => {});
+                                                    showToast('success', `Approved "${user.username}". Email service unavailable — Activation PIN: ${res.pin} (copied).`);
+                                                  } else {
+                                                    showToast('success', `Approved "${user.username}".`);
+                                                  }
+                                                } finally {
+                                                  setApprovingUserId(null);
+                                                }
+                                              }}
+                                              className="text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
+                                            >
+                                              {approvingUserId === user.id ? 'Approving...' : 'Approve'}
+                                            </button>
+                                          )}
+                                          {isAwaitingPin && (
+                                            <button
+                                              type="button"
+                                              disabled={approvingUserId === user.id}
+                                              onClick={async () => {
+                                                if (!onResendActivationEmail) return;
+                                                setApprovingUserId(user.id);
+                                                try {
+                                                  const res = await onResendActivationEmail(user);
+                                                  if (res.sent) {
+                                                    showToast('success', `New Activation PIN emailed to ${res.email || user.email}.`);
+                                                  } else if (res.pin) {
+                                                    await navigator.clipboard?.writeText(res.pin).catch(() => {});
+                                                    showToast('success', `Email service unavailable — New Activation PIN: ${res.pin} (copied).`);
+                                                  } else {
+                                                    showToast('error', res.error || 'Could not resend Activation PIN.');
+                                                  }
+                                                } finally {
+                                                  setApprovingUserId(null);
+                                                }
+                                              }}
+                                              className="text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded-xl uppercase transition-all disabled:opacity-50"
+                                            >
+                                              {approvingUserId === user.id ? 'Sending...' : 'Resend PIN'}
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setResetPasswordModal({
+                                                user,
+                                                newPassword: '',
+                                                activateAccount: (user.status || 'active') !== 'active',
+                                                isSaving: false,
+                                              })
+                                            }
+                                            className="text-[10px] font-bold text-gray-700 bg-white hover:bg-gray-100 border border-gray-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
+                                            title={`Reset password for ${user.username}`}
+                                          >
+                                            Reset Password
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setPendingDeleteAction({ type: 'delete-user', id: user.id, username: user.username, email: user.email })}
+                                            className="inline-flex items-center gap-1 text-[10px] font-bold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1.5 rounded-xl uppercase transition-all"
+                                            title={`Remove user ${user.username}`}
+                                          >
+                                            <TrashIcon className="w-3.5 h-3.5" />
+                                            Remove
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider shrink-0">
+                                          {isBuiltInAdmin ? 'Protected Admin' : 'This Account'}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
 
                 {adminPanelTab === 'notifications' && (
                   <div className="space-y-4">

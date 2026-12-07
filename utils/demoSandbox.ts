@@ -236,6 +236,17 @@ export function createDemoSandboxSnapshot(): DemoSandboxSnapshot {
       status: 'active',
       currentAction: 'Dashboard',
     },
+    {
+      id: 'demo_sess_kamal_old',
+      adminName: 'prof_kamal',
+      email: 'kamal.demo@university.edu',
+      device: 'Edge • macOS',
+      date: new Date(now).toISOString().slice(0, 10),
+      loginTime: now - 4 * 60 * 60 * 1000,
+      lastActiveTime: now - 95 * 60 * 1000,
+      status: 'signed_out',
+      currentAction: 'Signed out',
+    },
   ];
 
   const adminNotifications: AdminNotification[] = [

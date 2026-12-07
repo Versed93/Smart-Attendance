@@ -24,6 +24,7 @@ import type {
 import type { PreRegisteredStudent } from './studentList';
 import { createDemoSandboxSnapshot, type DemoSandboxSnapshot } from './utils/demoSandbox';
 import { getOrCreateStudentDeviceNonce, scrubQrUrlFromAddressBar } from './utils/qrSecurity';
+import { getClassroomStorageKey, postClassroomWindowClosed } from './utils/classroomWindow';
 
 type View = 'teacher' | 'student';
 type IntegrationType = 'google_sheets' | 'airtable' | 'firebase';
@@ -107,17 +108,48 @@ const areStudentRostersEqual = (a: PreRegisteredStudent[] = [], b: PreRegistered
 
 const MainApp: React.FC = () => {
   const [initialUrlParams] = useState(() => new URLSearchParams(window.location.search));
-  const token = initialUrlParams.get('t');
-  const qrSigParam = initialUrlParams.get('sig') || '';
-  const pinParam = initialUrlParams.get('pin') === '1';
-  const courseNameParam = initialUrlParams.get('c');
-  const courseIdParam = initialUrlParams.get('cid');
-  const weekParam = initialUrlParams.get('w');
-  const isOfflineScan = initialUrlParams.get('offline') === 'true';
+  const [scannedQrBootParams, setScannedQrBootParams] = useState(() => ({
+    token: initialUrlParams.get('t') || '',
+    qrSigParam: initialUrlParams.get('sig') || '',
+    pinParam: initialUrlParams.get('pin') === '1',
+    courseNameParam: initialUrlParams.get('c'),
+    courseIdParam: initialUrlParams.get('cid'),
+    weekParam: initialUrlParams.get('w'),
+    isOfflineScan: initialUrlParams.get('offline') === 'true',
+    latParam: initialUrlParams.get('lat'),
+    lngParam: initialUrlParams.get('lng'),
+    radParam: initialUrlParams.get('rad'),
+  }));
+  const {
+    token,
+    qrSigParam,
+    pinParam,
+    courseNameParam,
+    courseIdParam,
+    weekParam,
+    isOfflineScan,
+    latParam,
+    lngParam,
+    radParam,
+  } = scannedQrBootParams;
+
+  const clearInitialQrParams = useCallback(() => {
+    setScannedQrBootParams({
+      token: '',
+      qrSigParam: '',
+      pinParam: false,
+      courseNameParam: null,
+      courseIdParam: null,
+      weekParam: null,
+      isOfflineScan: false,
+      latParam: null,
+      lngParam: null,
+      radParam: null,
+    });
+    scrubQrUrlFromAddressBar();
+  }, []);
+
   const testEmailParam = initialUrlParams.get('test_email');
-  const latParam = initialUrlParams.get('lat');
-  const lngParam = initialUrlParams.get('lng');
-  const radParam = initialUrlParams.get('rad');
   const [isDemoMode, setIsDemoMode] = useState(() => initialUrlParams.get('demo') === '1' && !token);
   const [initialDemoSnapshot] = useState<DemoSandboxSnapshot | null>(() =>
     initialUrlParams.get('demo') === '1' && !token ? createDemoSandboxSnapshot() : null
@@ -229,6 +261,9 @@ const MainApp: React.FC = () => {
   const [currentUserRole, setCurrentUserRole] = useState<'admin' | 'lecturer'>(() =>
     initialDemoSnapshot ? 'admin' : 'lecturer'
   );
+  const [currentSessionId, setCurrentSessionId] = useState(() =>
+    initialDemoSnapshot ? 'demo_sess_admin' : ''
+  );
 
   const [attendanceList, setAttendanceList] = useState<Student[]>(() =>
     initialDemoSnapshot ? initialDemoSnapshot.attendanceList : []
@@ -306,6 +341,7 @@ const MainApp: React.FC = () => {
     setCurrentAdminName('');
     setCurrentUserId('');
     setCurrentUserRole('lecturer');
+    setCurrentSessionId('');
     setRegisteredUsers([]);
     setCoLecturerOptions([]);
     setAdminSessions([]);
@@ -315,18 +351,21 @@ const MainApp: React.FC = () => {
     setAttendanceList([]);
     setCourses([]);
     setActiveCourse('');
+    setSelectedWeek('W1');
     setKnownStudents([]);
     setTeacherHistory([]);
     setScriptUrl('');
     setScriptSecret('');
     setScriptSecretConfigured(false);
     setScriptSecretFromEnv(false);
+    setIsSheetScriptConfigured(false);
     setAdminEmail('');
     setFirebaseDatabaseUrl('');
     setAirtableConfigured(false);
     setAirtableFromEnv(false);
     setAirtableBaseId('');
     setAirtableTableName('Attendance');
+    setDemoNotice('');
     hasInitializedUserPrefRef.current = false;
     courseEditedAtRef.current = 0;
     try {
@@ -334,16 +373,20 @@ const MainApp: React.FC = () => {
         localStorage.removeItem(key);
       }
       localStorage.removeItem('smart-attendance-classroom-state-v1');
+      localStorage.removeItem(getClassroomStorageKey());
+      localStorage.removeItem(LAST_SCAN_DATE_KEY);
     } catch {
       // Ignore storage errors
     }
+    postClassroomWindowClosed();
+    clearInitialQrParams();
     if (noticeMessage) {
       setActivationNotice({ type: 'error', message: noticeMessage });
     }
     setView('teacher');
     setIsKioskMode(false);
     setScannedStudentSession({});
-  }, []);
+  }, [clearInitialQrParams]);
 
   const handleDemoReset = useCallback(() => {
     const snap = createDemoSandboxSnapshot();
@@ -356,6 +399,7 @@ const MainApp: React.FC = () => {
     setCurrentUserRole('admin');
     setCurrentAdminName('admin');
     setCurrentUserId('admin');
+    setCurrentSessionId('demo_sess_admin');
     setScannedStudentSession({});
     setCourses(snap.courses);
     setActiveCourse(snap.activeCourse);
@@ -488,6 +532,7 @@ const MainApp: React.FC = () => {
             setCurrentUserId(sessionData.user.id);
             setCurrentUserRole(sessionData.user.role === 'admin' ? 'admin' : 'lecturer');
             if (sessionData.session) {
+              setCurrentSessionId(sessionData.session.id || '');
               setAdminSessions(prev => [
                 sessionData.session!,
                 ...prev.filter(s => s.id !== sessionData.session!.id),
@@ -521,6 +566,10 @@ const MainApp: React.FC = () => {
           ? data.user.role
           : 'lecturer';
 
+      if (typeof data.currentSessionId === 'string' && data.currentSessionId) {
+        setCurrentSessionId(data.currentSessionId);
+      }
+
       if (data.user) {
         setCurrentUserRole(effectiveRole);
         if (data.user.username) setCurrentAdminName(data.user.username);
@@ -553,8 +602,14 @@ const MainApp: React.FC = () => {
           if (typeof data.config.scriptSecretFromEnv === 'boolean') {
             setScriptSecretFromEnv(data.config.scriptSecretFromEnv);
           }
-          if (typeof data.config.databaseUrl === 'string') {
-            setFirebaseDatabaseUrl(data.config.databaseUrl);
+          if (typeof data.config.firebaseConfigured === 'boolean') {
+            setFirebaseDatabaseUrl(
+              data.config.firebaseConfigured ? 'Configured server-side (protected)' : 'Not configured on server'
+            );
+          } else if (typeof data.config.databaseUrl === 'string' && data.config.databaseUrl) {
+            setFirebaseDatabaseUrl('Configured server-side (protected)');
+          } else {
+            setFirebaseDatabaseUrl('');
           }
           if (typeof data.config.adminEmail === 'string') {
             setAdminEmail(data.config.adminEmail);
@@ -1590,8 +1645,11 @@ const MainApp: React.FC = () => {
       setCurrentAdminName(data.user.username);
       setCurrentUserId(data.user.id);
       setCurrentUserRole(data.user.role === 'admin' ? 'admin' : 'lecturer');
+      clearInitialQrParams();
+      setScannedStudentSession({});
       setView('teacher');
       if (data.session) {
+        setCurrentSessionId(data.session.id || '');
         setAdminSessions(prev => [data.session!, ...prev]);
       }
       return { success: true };
@@ -1645,7 +1703,10 @@ const MainApp: React.FC = () => {
       setCurrentAdminName(data.user.username);
       setCurrentUserId(data.user.id);
       setCurrentUserRole('admin');
+      clearInitialQrParams();
+      setScannedStudentSession({});
       if (data.session) {
+        setCurrentSessionId(data.session.id || '');
         setAdminSessions(prev => [data.session!, ...prev]);
       }
       setView('teacher');
@@ -1785,10 +1846,12 @@ const MainApp: React.FC = () => {
   const handleDeleteUser = useCallback(async (userId: string) => {
     const targetUser = registeredUsers.find(u => u.id === userId);
     if (!targetUser || targetUser.role === 'admin' || targetUser.username.toLowerCase() === 'admin') return;
+    const cleanName = targetUser.username.trim().toLowerCase();
     setRegisteredUsers(prev => prev.filter(u => u.id !== userId));
+    setAdminSessions(prev => prev.filter(s => s.id === currentSessionId || s.adminName.trim().toLowerCase() !== cleanName));
     if (isDemoMode) return;
     await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'DELETE' }).catch(() => { /* ignore */ });
-  }, [apiFetch, isDemoMode, registeredUsers]);
+  }, [apiFetch, currentSessionId, isDemoMode, registeredUsers]);
 
   const handleActivateWithPin = async (
     usernameOrEmail: string,
@@ -1826,8 +1889,11 @@ const MainApp: React.FC = () => {
         setCurrentAdminName(data.user.username);
         setCurrentUserId(data.user.id);
         setCurrentUserRole(data.user.role === 'admin' ? 'admin' : 'lecturer');
+        clearInitialQrParams();
+        setScannedStudentSession({});
         setView('teacher');
         if (data.session) {
+          setCurrentSessionId(data.session.id || '');
           setAdminSessions(prev => [data.session!, ...prev]);
         }
         return {
@@ -2013,20 +2079,199 @@ const MainApp: React.FC = () => {
   }, [apiFetch, isDemoMode, syncAllCloudState]);
 
   const handleRevokeSession = useCallback(async (sessionId: string) => {
+    if (sessionId === currentSessionId) return;
     const now = Date.now();
     setAdminSessions(prev =>
-      prev.map(s => (s.id === sessionId ? { ...s, status: 'signed_out', lastActiveTime: now } : s))
+      prev.map(s =>
+        s.id === sessionId
+          ? { ...s, status: 'signed_out', lastActiveTime: now, currentAction: 'Signed out by Admin' }
+          : s
+      )
     );
     if (isDemoMode) return;
     await apiFetch(`/api/admin/sessions/${encodeURIComponent(sessionId)}/revoke`, { method: 'POST' }).catch(() => { /* ignore */ });
-  }, [apiFetch, isDemoMode]);
+  }, [apiFetch, currentSessionId, isDemoMode]);
+
+  const handleClearSession = useCallback(async (sessionId: string) => {
+    if (sessionId === currentSessionId) return;
+    setAdminSessions(prev => prev.filter(s => s.id !== sessionId));
+    if (isDemoMode) return;
+    await apiFetch(`/api/admin/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => { /* ignore */ });
+  }, [apiFetch, currentSessionId, isDemoMode]);
+
+  const handleRevokeSessionsByStatus = useCallback(async (statusGroup: 'online' | 'idle') => {
+    const now = Date.now();
+    const onlineThresholdMs = 90 * 1000;
+    setAdminSessions(prev =>
+      prev.map(s => {
+        if (s.id === currentSessionId || s.status !== 'active') return s;
+        const lastSeen = s.lastActiveTime || s.loginTime || 0;
+        const isOnline = now - lastSeen <= onlineThresholdMs;
+        const matches = statusGroup === 'online' ? isOnline : !isOnline;
+        return matches
+          ? { ...s, status: 'signed_out', lastActiveTime: now, currentAction: 'Signed out by Admin' }
+          : s;
+      })
+    );
+    if (isDemoMode) return;
+    await apiFetch('/api/admin/sessions/revoke-by-status', {
+      method: 'POST',
+      body: JSON.stringify({ status: statusGroup }),
+    }).catch(() => { /* ignore */ });
+  }, [apiFetch, currentSessionId, isDemoMode]);
+
+  const handleClearSessionsByStatus = useCallback(async (statusGroup: 'online' | 'idle' | 'signed_out') => {
+    const now = Date.now();
+    const onlineThresholdMs = 90 * 1000;
+    setAdminSessions(prev =>
+      prev.filter(s => {
+        if (s.id === currentSessionId) return true;
+        const lastSeen = s.lastActiveTime || s.loginTime || 0;
+        const isOnline = s.status === 'active' && now - lastSeen <= onlineThresholdMs;
+        const isIdle = s.status === 'active' && !isOnline;
+        if (statusGroup === 'online') return !isOnline;
+        if (statusGroup === 'idle') return !isIdle;
+        return s.status !== 'signed_out';
+      })
+    );
+    if (isDemoMode) return;
+    await apiFetch(`/api/admin/sessions/inactive?status=${encodeURIComponent(statusGroup)}`, {
+      method: 'DELETE',
+    }).catch(() => { /* ignore */ });
+  }, [apiFetch, currentSessionId, isDemoMode]);
 
   const handleClearInactiveSessions = useCallback(async () => {
     const staleThreshold = Date.now() - 2 * 60 * 1000;
-    setAdminSessions(prev => prev.filter(s => s.status === 'active' && (s.lastActiveTime || 0) >= staleThreshold));
+    setAdminSessions(prev =>
+      prev.filter(s => s.id === currentSessionId || (s.status === 'active' && (s.lastActiveTime || 0) >= staleThreshold))
+    );
     if (isDemoMode) return;
     await apiFetch('/api/admin/sessions/inactive', { method: 'DELETE' }).catch(() => { /* ignore */ });
-  }, [apiFetch, isDemoMode]);
+  }, [apiFetch, currentSessionId, isDemoMode]);
+
+  const handleSignOutUser = useCallback(async (userId: string) => {
+    const targetUser = registeredUsers.find(u => u.id === userId);
+    if (!targetUser || targetUser.role === 'admin' || targetUser.username.toLowerCase() === 'admin' || targetUser.id === currentUserId) {
+      return;
+    }
+    const now = Date.now();
+    const cleanName = targetUser.username.trim().toLowerCase();
+    setAdminSessions(prev =>
+      prev.map(s =>
+        s.id !== currentSessionId && s.adminName.trim().toLowerCase() === cleanName && s.status !== 'signed_out'
+          ? { ...s, status: 'signed_out', lastActiveTime: now, currentAction: 'Signed out by Admin' }
+          : s
+      )
+    );
+    if (isDemoMode) return;
+    await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/sign-out`, { method: 'POST' }).catch(() => { /* ignore */ });
+  }, [apiFetch, currentSessionId, currentUserId, isDemoMode, registeredUsers]);
+
+  const handleClearUserStatus = useCallback(async (userId: string) => {
+    const targetUser = registeredUsers.find(u => u.id === userId);
+    if (!targetUser || targetUser.role === 'admin' || targetUser.username.toLowerCase() === 'admin' || targetUser.id === currentUserId) {
+      return;
+    }
+    const cleanName = targetUser.username.trim().toLowerCase();
+    setAdminSessions(prev =>
+      prev.filter(s => s.id === currentSessionId || s.adminName.trim().toLowerCase() !== cleanName)
+    );
+    if (isDemoMode) return;
+    await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/sessions`, { method: 'DELETE' }).catch(() => { /* ignore */ });
+  }, [apiFetch, currentSessionId, currentUserId, isDemoMode, registeredUsers]);
+
+  const handleSignOutUsersByStatus = useCallback(async (statusGroup: 'online' | 'idle') => {
+    const now = Date.now();
+    const onlineThresholdMs = 90 * 1000;
+    const matchingNames = new Set(
+      registeredUsers
+        .filter(u => {
+          const isBuiltInAdmin = u.role === 'admin' || u.username.toLowerCase() === 'admin';
+          if (isBuiltInAdmin || u.id === currentUserId) return false;
+          if (u.status && u.status !== 'active') return false;
+          const cleanName = u.username.trim().toLowerCase();
+          const userSessions = adminSessions.filter(s => s.adminName.trim().toLowerCase() === cleanName);
+          const hasOnline = userSessions.some(
+            s => s.status === 'active' && now - (s.lastActiveTime || s.loginTime || 0) <= onlineThresholdMs
+          );
+          const hasIdle =
+            !hasOnline &&
+            userSessions.some(s => s.status === 'active' && now - (s.lastActiveTime || s.loginTime || 0) > onlineThresholdMs);
+          return statusGroup === 'online' ? hasOnline : hasIdle;
+        })
+        .map(u => u.username.trim().toLowerCase())
+    );
+    if (matchingNames.size > 0) {
+      setAdminSessions(prev =>
+        prev.map(s =>
+          s.id !== currentSessionId && matchingNames.has(s.adminName.trim().toLowerCase()) && s.status !== 'signed_out'
+            ? { ...s, status: 'signed_out', lastActiveTime: now, currentAction: 'Signed out by Admin' }
+            : s
+        )
+      );
+    }
+    if (isDemoMode) return;
+    await apiFetch('/api/admin/users/sign-out-by-status', {
+      method: 'POST',
+      body: JSON.stringify({ status: statusGroup }),
+    }).catch(() => { /* ignore */ });
+  }, [adminSessions, apiFetch, currentSessionId, currentUserId, isDemoMode, registeredUsers]);
+
+  const handleClearUsersStatusByStatus = useCallback(async (statusGroup: 'online' | 'idle' | 'signed_out') => {
+    const now = Date.now();
+    const onlineThresholdMs = 90 * 1000;
+    const matchingNames = new Set(
+      registeredUsers
+        .filter(u => {
+          const isBuiltInAdmin = u.role === 'admin' || u.username.toLowerCase() === 'admin';
+          if (isBuiltInAdmin || u.id === currentUserId) return false;
+          if (u.status && u.status !== 'active') return false;
+          const cleanName = u.username.trim().toLowerCase();
+          const userSessions = adminSessions.filter(s => s.adminName.trim().toLowerCase() === cleanName);
+          const hasOnline = userSessions.some(
+            s => s.status === 'active' && now - (s.lastActiveTime || s.loginTime || 0) <= onlineThresholdMs
+          );
+          const hasIdle =
+            !hasOnline &&
+            userSessions.some(s => s.status === 'active' && now - (s.lastActiveTime || s.loginTime || 0) > onlineThresholdMs);
+          if (statusGroup === 'online') return hasOnline;
+          if (statusGroup === 'idle') return hasIdle;
+          return !hasOnline && !hasIdle;
+        })
+        .map(u => u.username.trim().toLowerCase())
+    );
+    if (matchingNames.size > 0) {
+      setAdminSessions(prev =>
+        prev.filter(s => s.id === currentSessionId || !matchingNames.has(s.adminName.trim().toLowerCase()))
+      );
+    }
+    if (isDemoMode) return;
+    await apiFetch(`/api/admin/users/sessions-by-status?status=${encodeURIComponent(statusGroup)}`, {
+      method: 'DELETE',
+    }).catch(() => { /* ignore */ });
+  }, [adminSessions, apiFetch, currentSessionId, currentUserId, isDemoMode, registeredUsers]);
+
+  const handleDeleteUsersByStatus = useCallback(async (statusGroup: 'pending' | 'approved_pending_pin') => {
+    const targetUsers = registeredUsers.filter(u => {
+      const isBuiltInAdmin = u.role === 'admin' || u.username.toLowerCase() === 'admin';
+      return !isBuiltInAdmin && u.id !== currentUserId && u.status === statusGroup;
+    });
+    const targetIds = new Set(targetUsers.map(u => u.id));
+    const targetNames = new Set(targetUsers.map(u => u.username.trim().toLowerCase()));
+    if (targetIds.size > 0) {
+      setRegisteredUsers(prev => prev.filter(u => !targetIds.has(u.id)));
+      setAdminSessions(prev =>
+        prev.filter(s => s.id === currentSessionId || !targetNames.has(s.adminName.trim().toLowerCase()))
+      );
+      setAdminNotifications(prev =>
+        prev.map(n => (n.type === 'user_signup' && n.userId && targetIds.has(n.userId) ? { ...n, read: true } : n))
+      );
+    }
+    if (isDemoMode) return;
+    await apiFetch(`/api/admin/users/by-status?status=${encodeURIComponent(statusGroup)}`, {
+      method: 'DELETE',
+    }).catch(() => { /* ignore */ });
+  }, [apiFetch, currentSessionId, currentUserId, isDemoMode, registeredUsers]);
 
   const handleMarkNotificationRead = useCallback(async (notifId: string) => {
     setAdminNotifications(prev => prev.map(n => (n.id === notifId ? { ...n, read: true } : n)));
@@ -2245,9 +2490,11 @@ const MainApp: React.FC = () => {
   }, [activeCourse, apiFetch, isDemoMode, resolveCourseId]);
 
   const handleEnterKiosk = useCallback(() => {
+    clearInitialQrParams();
+    setScannedStudentSession({});
     setIsKioskMode(true);
     setView('student');
-  }, []);
+  }, [clearInitialQrParams]);
 
   const handleIssueQrToken = useCallback(async (params: {
     courseName: string;
@@ -2872,10 +3119,11 @@ const MainApp: React.FC = () => {
   );
 
   const handleSwitchToTeacher = useCallback(() => {
+    clearInitialQrParams();
     setIsKioskMode(false);
     setScannedStudentSession({});
     setView('teacher');
-  }, []);
+  }, [clearInitialQrParams]);
 
   return (
     <div className="min-h-screen bg-gray-100 flex flex-col font-sans antialiased">
@@ -2991,6 +3239,7 @@ const MainApp: React.FC = () => {
               onClearTeacherHistory={handleClearTeacherHistory}
               registeredUsers={registeredUsers}
               adminSessions={adminSessions}
+              currentSessionId={currentSessionId}
               adminNotifications={adminNotifications}
               userNotifications={userNotifications}
               adminEmail={adminEmail}
@@ -2999,7 +3248,15 @@ const MainApp: React.FC = () => {
               onActivateUser={handleActivateUser}
               onResendActivationEmail={handleResendActivationEmail}
               onResetUserPassword={handleResetUserPassword}
+              onSignOutUser={handleSignOutUser}
+              onClearUserStatus={handleClearUserStatus}
+              onSignOutUsersByStatus={handleSignOutUsersByStatus}
+              onClearUsersStatusByStatus={handleClearUsersStatusByStatus}
+              onDeleteUsersByStatus={handleDeleteUsersByStatus}
               onRevokeSession={handleRevokeSession}
+              onClearSession={handleClearSession}
+              onRevokeSessionsByStatus={handleRevokeSessionsByStatus}
+              onClearSessionsByStatus={handleClearSessionsByStatus}
               onClearInactiveSessions={handleClearInactiveSessions}
               onMarkNotificationRead={handleMarkNotificationRead}
               onMarkAllNotificationsRead={handleMarkAllNotificationsRead}

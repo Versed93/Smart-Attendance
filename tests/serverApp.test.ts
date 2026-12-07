@@ -795,5 +795,624 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(remaining[0].senderName).toBe('ALICE TAN');
     expect(remaining[0].status).toBe('open');
   });
+
+  it('prevents cross-course QR grant spoofing, shared-name roster/history leaks, and bulk courseId injection', async () => {
+    const app = createApiApp();
+    const { cookieHeader: adminCookie } = await setupAdminAndGetCookie(app);
+
+    const signupAndLogin = async (username: string) => {
+      await request(app)
+        .post('/api/auth/signup')
+        .send({ username, email: `${username}@uts.edu.my`, password: 'StrongPassword!123' });
+      const syncRes = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+      const userObj = (syncRes.body.users as Array<{ id: string; username: string }>).find(
+        (u) => u.username === username
+      )!;
+      const approveRes = await request(app)
+        .post(`/api/admin/users/${userObj.id}/activate`)
+        .set('Cookie', adminCookie)
+        .set('X-Requested-With', 'SmartAttendance')
+        .send({});
+      await request(app)
+        .post('/api/auth/activate')
+        .send({ usernameOrEmail: username, pin: String(approveRes.body.pin) });
+      const loginRes = await request(app)
+        .post('/api/auth/login')
+        .send({ usernameOrEmail: username, password: 'StrongPassword!123' });
+      return String(loginRes.body.token);
+    };
+
+    const tokenOne = await signupAndLogin('lect_shared_1');
+    const tokenTwo = await signupAndLogin('lect_shared_2');
+
+    // Both lecturers create distinct courses with the EXACT same subject name
+    const courseOneRes = await request(app)
+      .post('/api/courses')
+      .set('Authorization', `Bearer ${tokenOne}`)
+      .send({
+        courseName: 'DATA STRUCTURES',
+        selectedWeek: 'W1',
+        students: [{ id: 'DS101', name: 'ALICE ONE' }],
+      });
+    expect(courseOneRes.status).toBe(200);
+    const courseOneId = String(courseOneRes.body.course.id);
+
+    const courseTwoRes = await request(app)
+      .post('/api/courses')
+      .set('Authorization', `Bearer ${tokenTwo}`)
+      .send({
+        courseName: 'DATA STRUCTURES',
+        selectedWeek: 'W1',
+        students: [{ id: 'DS202', name: 'BOB TWO' }],
+      });
+    expect(courseTwoRes.status).toBe(200);
+    const courseTwoId = String(courseTwoRes.body.course.id);
+    expect(courseOneId).not.toBe(courseTwoId);
+
+    // 1. Shared-name roster isolation: lect_shared_1 calling by courseName only sees ALICE ONE
+    const rosterOne = await request(app)
+      .get('/api/student/roster?course=DATA%20STRUCTURES')
+      .set('Authorization', `Bearer ${tokenOne}`);
+    expect(rosterOne.status).toBe(200);
+    expect(rosterOne.body.students).toEqual([{ id: 'DS101', name: 'ALICE ONE' }]);
+
+    const kioskLookupOne = await request(app)
+      .post('/api/student/lookup-id')
+      .set('Authorization', `Bearer ${tokenOne}`)
+      .send({
+        kioskMode: true,
+        courseName: 'DATA STRUCTURES',
+        studentId: 'DS202',
+      });
+    expect(kioskLookupOne.status).toBe(200);
+    expect(kioskLookupOne.body.found).toBe(false);
+
+    // 2. General Session QR grant cannot be hijacked to probe or check into courseTwoId
+    const genQr = await request(app)
+      .post('/api/qr/token')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({ courseName: 'General Session', week: 'W1', requirePin: false });
+    expect(genQr.status).toBe(200);
+
+    const deviceNonce = 'student-device-nonce-abc-1234567890';
+    const verifyGen = await request(app)
+      .post('/api/qr/verify')
+      .set('User-Agent', 'Mozilla/5.0 TestBrowser')
+      .send({ sig: genQr.body.qrToken, deviceNonce });
+    expect(verifyGen.status).toBe(200);
+    const genGrant = String(verifyGen.body.checkinToken);
+
+    const spoofLookup = await request(app)
+      .post('/api/student/lookup-id')
+      .set('User-Agent', 'Mozilla/5.0 TestBrowser')
+      .send({
+        checkinToken: genGrant,
+        deviceNonce,
+        studentId: 'DS202',
+        courseId: courseTwoId,
+        courseName: 'DATA STRUCTURES',
+      });
+    expect(spoofLookup.status).toBe(200);
+    expect(spoofLookup.body.found).toBe(false);
+
+    const spoofCheckin = await request(app)
+      .post('/api/student/checkin')
+      .set('User-Agent', 'Mozilla/5.0 TestBrowser')
+      .send({
+        checkinToken: genGrant,
+        deviceNonce,
+        studentId: 'DS202',
+        name: 'BOB TWO',
+        courseId: courseTwoId,
+        courseName: 'DATA STRUCTURES',
+        week: 'W1',
+      });
+    expect(spoofCheckin.status).toBe(403);
+
+    // 3. Bulk & Remove routes must reject records injecting another lecturer's courseId
+    const bulkInject = await request(app)
+      .post('/api/attendance/bulk')
+      .set('Authorization', `Bearer ${tokenOne}`)
+      .send({
+        courseName: 'DATA STRUCTURES',
+        courseId: courseOneId,
+        week: 'W1',
+        records: [
+          {
+            studentId: 'DS202',
+            name: 'BOB TWO',
+            status: 'P',
+            courseName: 'DATA STRUCTURES',
+            courseId: courseTwoId,
+          },
+        ],
+      });
+    expect(bulkInject.status).toBe(403);
+
+    const removeInject = await request(app)
+      .post('/api/attendance/remove')
+      .set('Authorization', `Bearer ${tokenOne}`)
+      .send({
+        courseName: 'DATA STRUCTURES',
+        courseId: courseOneId,
+        removals: [
+          {
+            studentId: 'DS202',
+            name: 'BOB TWO',
+            courseName: 'DATA STRUCTURES',
+            courseId: courseTwoId,
+          },
+        ],
+      });
+    expect(removeInject.status).toBe(403);
+
+    // 4. Shared-name history entries without courseId are not leaked or deleted across lecturers
+    dbStore.attendance_history = {
+      legacy_shared: {
+        studentId: 'DS999',
+        name: 'SHARED LEGACY',
+        email: 'DS999@student.edu.my',
+        status: 'P',
+        timestamp: 1700000123000,
+        courseName: 'DATA STRUCTURES',
+        week: 'W1',
+      },
+      own_one: {
+        studentId: 'DS101',
+        name: 'ALICE ONE',
+        email: 'DS101@student.edu.my',
+        status: 'P',
+        timestamp: 1700000124000,
+        courseName: 'DATA STRUCTURES',
+        courseId: courseOneId,
+        week: 'W1',
+      },
+    };
+
+    const syncOne = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${tokenOne}`);
+    expect(syncOne.status).toBe(200);
+    const historyIds = (syncOne.body.history as Array<{ studentId: string }>).map((h) => h.studentId);
+    expect(historyIds).toContain('DS101');
+    expect(historyIds).not.toContain('DS999');
+
+    const deleteLegacyItem = await request(app)
+      .delete('/api/history/item?timestamp=1700000123000&studentId=DS999')
+      .set('Authorization', `Bearer ${tokenOne}`);
+    expect(deleteLegacyItem.status).toBe(403);
+    expect((dbStore.attendance_history as JsonRecord).legacy_shared).toBeTruthy();
+  });
+
+  it('organizes Live Activity sessions by status and lets admins sign out or clear sessions individually or by group', async () => {
+    const app = createApiApp();
+    const { cookieHeader: adminCookie } = await setupAdminAndGetCookie(app);
+
+    const createAndLogin = async (username: string) => {
+      await request(app)
+        .post('/api/auth/signup')
+        .send({ username, email: `${username}@uts.edu.my`, password: 'StrongPassword!123' });
+      const syncRes = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+      const userObj = (syncRes.body.users as Array<{ id: string; username: string }>).find(
+        (u) => u.username === username
+      )!;
+      const approveRes = await request(app)
+        .post(`/api/admin/users/${userObj.id}/activate`)
+        .set('Cookie', adminCookie)
+        .set('X-Requested-With', 'SmartAttendance')
+        .send({});
+      await request(app)
+        .post('/api/auth/activate')
+        .send({ usernameOrEmail: username, pin: String(approveRes.body.pin) });
+      const loginRes = await request(app)
+        .post('/api/auth/login')
+        .send({ usernameOrEmail: username, password: 'StrongPassword!123' });
+      return {
+        token: String(loginRes.body.token),
+        sessionId: String(loginRes.body.session.id),
+      };
+    };
+
+    const user1 = await createAndLogin('lect_live_1');
+    const user2 = await createAndLogin('lect_live_2');
+
+    // Sync gives currentSessionId so admin never accidentally revokes/clears own active browser session
+    const adminSync = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+    expect(adminSync.status).toBe(200);
+    const adminSessionId = String(adminSync.body.currentSessionId || '');
+    expect(adminSessionId).toBeTruthy();
+
+    const selfRevoke = await request(app)
+      .post(`/api/admin/sessions/${adminSessionId}/revoke`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance');
+    expect(selfRevoke.status).toBe(400);
+
+    // Move user2's session timestamp back 5 minutes to simulate an Idle session
+    const sessionsStore = dbStore.admin_logins as Record<string, Record<string, unknown>>;
+    sessionsStore[user2.sessionId].lastActiveTime = Date.now() - 5 * 60 * 1000;
+
+    // 1. Admin revokes all Online sessions (should revoke user1 only, preserve admin self & idle user2)
+    const revokeOnline = await request(app)
+      .post('/api/admin/sessions/revoke-by-status')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({ status: 'online' });
+    expect(revokeOnline.status).toBe(200);
+    expect(revokeOnline.body.revokedCount).toBe(1);
+
+    const user1Check = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${user1.token}`);
+    expect(user1Check.status).toBe(401);
+
+    const user2Check = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${user2.token}`);
+    expect(user2Check.status).toBe(200);
+
+    // 2. Admin clears all Signed Out sessions (removes user1 entry, keeps admin & idle user2)
+    const clearSignedOut = await request(app)
+      .delete('/api/admin/sessions/inactive?status=signed_out')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance');
+    expect(clearSignedOut.status).toBe(200);
+    expect(clearSignedOut.body.clearedCount).toBe(1);
+    expect(sessionsStore[user1.sessionId]).toBeUndefined();
+    expect(sessionsStore[user2.sessionId]).toBeTruthy();
+    expect(sessionsStore[adminSessionId]).toBeTruthy();
+
+    // 3. Admin individually clears Idle user2 session -> revokes token AND deletes card
+    const clearUser2 = await request(app)
+      .delete(`/api/admin/sessions/${user2.sessionId}`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance');
+    expect(clearUser2.status).toBe(200);
+    expect(sessionsStore[user2.sessionId]).toBeUndefined();
+
+    const user2AfterClear = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${user2.token}`);
+    expect(user2AfterClear.status).toBe(401);
+  });
+
+  it('supports User Directory status-grouped sign-out, session status clear, and pending signup cleanup', async () => {
+    const app = createApiApp();
+    const { cookieHeader: adminCookie } = await setupAdminAndGetCookie(app);
+
+    const signupActiveUser = async (username: string) => {
+      await request(app)
+        .post('/api/auth/signup')
+        .send({ username, email: `${username}@uts.edu.my`, password: 'StrongPassword!123' });
+      const syncRes = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+      const userObj = (syncRes.body.users as Array<{ id: string; username: string }>).find(
+        (u) => u.username === username
+      )!;
+      const approveRes = await request(app)
+        .post(`/api/admin/users/${userObj.id}/activate`)
+        .set('Cookie', adminCookie)
+        .set('X-Requested-With', 'SmartAttendance')
+        .send({});
+      await request(app)
+        .post('/api/auth/activate')
+        .send({ usernameOrEmail: username, pin: String(approveRes.body.pin) });
+      const loginRes = await request(app)
+        .post('/api/auth/login')
+        .send({ usernameOrEmail: username, password: 'StrongPassword!123' });
+      return {
+        userId: userObj.id,
+        token: String(loginRes.body.token),
+        sessionId: String(loginRes.body.session.id),
+      };
+    };
+
+    const lectOnline = await signupActiveUser('usr_online');
+    const lectIdle = await signupActiveUser('usr_idle');
+    await request(app)
+      .post('/api/auth/signup')
+      .send({ username: 'usr_pending', email: 'usr_pending@uts.edu.my', password: 'StrongPassword!123' });
+
+    // Backdate lectIdle's session so they classify as Idle (>90s)
+    const sessionsStore = dbStore.admin_logins as Record<string, Record<string, unknown>>;
+    sessionsStore[lectIdle.sessionId].lastActiveTime = Date.now() - 5 * 60 * 1000;
+
+    // 1. Built-in admin cannot be signed out or cleared via Users endpoints
+    const adminSelfSignOut = await request(app)
+      .post('/api/admin/users/admin/sign-out')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({});
+    expect(adminSelfSignOut.status).toBe(400);
+
+    // 2. Sign out all Online non-admin users (revokes usr_online token + keeps usr_idle active)
+    const signOutOnline = await request(app)
+      .post('/api/admin/users/sign-out-by-status')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance')
+      .send({ status: 'online' });
+    expect(signOutOnline.status).toBe(200);
+    expect(signOutOnline.body.signedOutUsers).toBe(1);
+    expect(sessionsStore[lectOnline.sessionId].status).toBe('signed_out');
+
+    const onlineCheckAfterSignOut = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${lectOnline.token}`);
+    expect(onlineCheckAfterSignOut.status).toBe(401);
+
+    const idleStillOk = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${lectIdle.token}`);
+    expect(idleStillOk.status).toBe(200);
+
+    // 3. Clear session status for Idle user individually (revokes token & removes session entry, preserves user account)
+    const clearIdleUser = await request(app)
+      .delete(`/api/admin/users/${lectIdle.userId}/sessions`)
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance');
+    expect(clearIdleUser.status).toBe(200);
+    expect(sessionsStore[lectIdle.sessionId]).toBeUndefined();
+
+    const idleCheckAfterClear = await request(app)
+      .get('/api/dashboard/sync')
+      .set('Authorization', `Bearer ${lectIdle.token}`);
+    expect(idleCheckAfterClear.status).toBe(401);
+
+    // 4. Clear all Signed Out user session logs (removes lectOnline's signed_out log, keeps user account)
+    const clearSignedOutUsers = await request(app)
+      .delete('/api/admin/users/sessions-by-status?status=signed_out')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance');
+    expect(clearSignedOutUsers.status).toBe(200);
+    expect(clearSignedOutUsers.body.clearedSessions).toBe(1);
+    expect(sessionsStore[lectOnline.sessionId]).toBeUndefined();
+
+    // 5. Clear Pending Approval users removes usr_pending while keeping active users untouched
+    const clearPending = await request(app)
+      .delete('/api/admin/users/by-status?status=pending')
+      .set('Cookie', adminCookie)
+      .set('X-Requested-With', 'SmartAttendance');
+    expect(clearPending.status).toBe(200);
+    expect(clearPending.body.deletedCount).toBe(1);
+
+    const finalSync = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+    const remainingUsernames = (finalSync.body.users as Array<{ username: string }>).map((u) => u.username);
+    expect(remainingUsernames).toContain('admin');
+    expect(remainingUsernames).toContain('usr_online');
+    expect(remainingUsernames).toContain('usr_idle');
+    expect(remainingUsernames).not.toContain('usr_pending');
+  });
+
+  it('enforces backend-only DB/keys, stamps ownerId on every DB row, and scopes all responses by logged-in identity', async () => {
+    const origDbUrl = process.env.FIREBASE_DATABASE_URL;
+    process.env.VITE_FIREBASE_DATABASE_SECRET = 'should-never-be-used';
+    try {
+      const app = createApiApp();
+      const { cookieHeader: adminCookie, bearerToken: adminToken } = await setupAdminAndGetCookie(app);
+
+      await request(app)
+        .patch('/api/admin/config')
+        .set('Cookie', adminCookie)
+        .set('X-Requested-With', 'SmartAttendance')
+        .send({ integrationType: 'google_sheets', adminEmail: 'admin@uts.edu.my' });
+
+      const signupLecturer = async (username: string) => {
+        await request(app)
+          .post('/api/auth/signup')
+          .send({ username, email: `${username}@uts.edu.my`, password: 'StrongPassword!123' });
+        const syncRes = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+        const userObj = (syncRes.body.users as Array<{ id: string; username: string }>).find(
+          (u) => u.username === username
+        )!;
+        const approveRes = await request(app)
+          .post(`/api/admin/users/${userObj.id}/activate`)
+          .set('Cookie', adminCookie)
+          .set('X-Requested-With', 'SmartAttendance')
+          .send({});
+        await request(app)
+          .post('/api/auth/activate')
+          .send({ usernameOrEmail: username, pin: String(approveRes.body.pin) });
+        const loginRes = await request(app)
+          .post('/api/auth/login')
+          .send({ usernameOrEmail: username, password: 'StrongPassword!123' });
+        return {
+          id: userObj.id,
+          username,
+          token: String(loginRes.body.token),
+          sessionId: String(loginRes.body.session.id),
+        };
+      };
+
+      const lectA = await signupLecturer('owner_lect_a');
+      const lectB = await signupLecturer('owner_lect_b');
+
+      const courseARes = await request(app)
+        .post('/api/courses')
+        .set('Authorization', `Bearer ${lectA.token}`)
+        .send({
+          courseName: 'CLOUD ARCHITECTURE',
+          students: [{ id: 'CA101', name: 'ALICE TAN' }],
+        });
+      expect(courseARes.status).toBe(200);
+      const courseAId = String(courseARes.body.course.id);
+
+      const courseBRes = await request(app)
+        .post('/api/courses')
+        .set('Authorization', `Bearer ${lectB.token}`)
+        .send({
+          courseName: 'NETWORK SECURITY',
+          students: [{ id: 'NS202', name: 'BOB LIM' }],
+        });
+      expect(courseBRes.status).toBe(200);
+      const courseBId = String(courseBRes.body.course.id);
+
+      const qrRes = await request(app)
+        .post('/api/qr/token')
+        .set('Authorization', `Bearer ${lectA.token}`)
+        .send({ courseName: 'CLOUD ARCHITECTURE', courseId: courseAId, week: 'W1', requirePin: false });
+      expect(qrRes.status).toBe(200);
+
+      const deviceNonce = 'device_owner_isolation_nonce_123456';
+      const verifyRes = await request(app)
+        .post('/api/qr/verify')
+        .set('User-Agent', 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)')
+        .send({ sig: qrRes.body.qrToken, deviceNonce });
+      expect(verifyRes.status).toBe(200);
+
+      const checkinRes = await request(app)
+        .post('/api/student/checkin')
+        .set('User-Agent', 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)')
+        .send({
+          checkinToken: verifyRes.body.checkinToken,
+          deviceNonce,
+          name: 'ALICE TAN',
+          studentId: 'CA101',
+        });
+      expect(checkinRes.status).toBe(200);
+      expect(checkinRes.body.record.ownerId).toBe(lectA.id);
+
+      const supportRes = await request(app)
+        .post('/api/support/inquiries')
+        .set('Authorization', `Bearer ${lectA.token}`)
+        .send({
+          senderName: 'Owner Lect A',
+          subject: 'Need help',
+          message: 'Testing owner tagging on support inquiry.',
+        });
+      expect(supportRes.status).toBe(200);
+
+      const logoutB = await request(app)
+        .post('/api/auth/logout')
+        .set('Authorization', `Bearer ${lectB.token}`);
+      expect(logoutB.status).toBe(200);
+
+      // 1. Assert backend does NOT leak raw DB URL even to Admin, and sends firebaseConfigured flag
+      const adminSync = await request(app)
+        .get('/api/dashboard/sync')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(adminSync.status).toBe(200);
+      expect(adminSync.body.config.databaseUrl).toBe('');
+      expect(adminSync.body.config.firebaseConfigured).toBe(true);
+      expect(adminSync.body.config.scriptSecret).toBe('');
+
+      // Assert every database collection row has ownerId set
+      const checkAllRowsHaveOwner = (rows: Record<string, Record<string, unknown>>) => {
+        const values = Object.values(rows || {});
+        expect(values.length).toBeGreaterThan(0);
+        for (const row of values) {
+          expect(typeof row.ownerId).toBe('string');
+          expect(String(row.ownerId).trim().length).toBeGreaterThan(0);
+        }
+      };
+
+      checkAllRowsHaveOwner(dbStore.app_users as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.admin_logins as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.courses as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.user_preferences as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.admin_notifications as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.support_inquiries as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.classroom_pins as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.used_qr_nonces as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.revoked_sessions as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.pending as Record<string, Record<string, unknown>>);
+      checkAllRowsHaveOwner(dbStore.attendance_history as Record<string, Record<string, unknown>>);
+      expect((dbStore.app_config as Record<string, unknown>).owner_id).toBe('admin');
+
+      const liveSessions = dbStore.live_sessions as Record<string, Record<string, Record<string, unknown>>>;
+      for (const sessionMap of Object.values(liveSessions)) {
+        checkAllRowsHaveOwner(sessionMap);
+      }
+      const userNotifs = dbStore.user_notifications as Record<string, Record<string, Record<string, unknown>>>;
+      for (const notifMap of Object.values(userNotifs)) {
+        checkAllRowsHaveOwner(notifMap);
+      }
+
+      const reloginB = await request(app)
+        .post('/api/auth/login')
+        .send({ usernameOrEmail: 'owner_lect_b', password: 'StrongPassword!123' });
+      expect(reloginB.status).toBe(200);
+      const lectBToken2 = String(reloginB.body.token);
+
+      // 2. Assert foreign ownerId in user_preferences, user_notifications, and history is filtered out
+      (dbStore.user_preferences as Record<string, Record<string, unknown>>)[lectB.id] = {
+        ownerId: lectA.id,
+        activeCourse: 'CLOUD ARCHITECTURE',
+        selectedWeek: 'W3',
+      };
+      (dbStore.user_notifications as Record<string, Record<string, unknown>>)[lectB.id] = {
+        foreign_notif: {
+          id: 'foreign_notif',
+          userId: lectA.id,
+          ownerId: lectA.id,
+          type: 'system_update',
+          title: 'Private',
+          message: 'Foreign notification',
+          createdAt: Date.now(),
+          read: false,
+        },
+      };
+
+      const syncB = await request(app)
+        .get('/api/dashboard/sync')
+        .set('Authorization', `Bearer ${lectBToken2}`);
+      expect(syncB.status).toBe(200);
+      expect(syncB.body.config.databaseUrl).toBe('');
+      expect(syncB.body.config.firebaseConfigured).toBe(false);
+      expect(syncB.body.userPref).toBeNull();
+      expect(syncB.body.userNotifications).toEqual([]);
+      expect((syncB.body.history as Array<{ studentId: string }>).some((h) => h.studentId === 'CA101')).toBe(false);
+
+      // 3. Queue only returns Lecturer B's own pending records (NOT Lecturer A's CA101)
+      const queueB = await request(app)
+        .get('/api/queue')
+        .set('Authorization', `Bearer ${lectBToken2}`);
+      expect(queueB.status).toBe(200);
+      expect(queueB.body.count).toBe(0);
+
+      // 4. Live attendance filters out any foreign-owned / foreign-courseId rows inside Lecturer B's session
+      const todaySeg = new Date().toISOString().split('T')[0];
+      const liveBMap = (liveSessions[`${todaySeg}_${courseBId}`] ||= {});
+      liveBMap.FOREIGN_STU = {
+        name: 'INTRUDER',
+        studentId: 'FOREIGN_STU',
+        email: 'x@student.edu.my',
+        status: 'P',
+        timestamp: Date.now(),
+        courseName: 'NETWORK SECURITY',
+        courseId: courseAId,
+        ownerId: lectA.id,
+      };
+      const liveBRes = await request(app)
+        .get(`/api/attendance/live?courseId=${encodeURIComponent(courseBId)}&course=NETWORK%20SECURITY`)
+        .set('Authorization', `Bearer ${lectBToken2}`);
+      expect(liveBRes.status).toBe(200);
+      expect((liveBRes.body.students as Array<{ studentId: string }>).some((s) => s.studentId === 'FOREIGN_STU')).toBe(false);
+
+      // 5. check-tab-ownership hides Lecturer A's identity from Lecturer B
+      const tabOwnerRes = await request(app)
+        .post('/api/courses/check-tab-ownership')
+        .set('Authorization', `Bearer ${lectBToken2}`)
+        .send({ tabs: [{ courseName: 'CLOUD ARCHITECTURE' }] });
+      expect(tabOwnerRes.status).toBe(200);
+      expect(tabOwnerRes.body.results[0].status).toBe('other');
+      expect(tabOwnerRes.body.results[0].ownerLabel).toBe('Another Lecturer');
+      expect(tabOwnerRes.body.results[0].reason).not.toContain('owner_lect_a');
+
+      // 6. Tampered session ownerId mismatch is rejected with 401
+      const sessionsStore = dbStore.admin_logins as Record<string, Record<string, unknown>>;
+      sessionsStore[reloginB.body.session.id].ownerId = lectA.id;
+      const hijackedSync = await request(app)
+        .get('/api/dashboard/sync')
+        .set('Authorization', `Bearer ${lectBToken2}`);
+      expect(hijackedSync.status).toBe(401);
+    } finally {
+      delete process.env.VITE_FIREBASE_DATABASE_SECRET;
+      if (origDbUrl !== undefined) {
+        process.env.FIREBASE_DATABASE_URL = origDbUrl;
+      }
+    }
+  });
 });
+
+
 

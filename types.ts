@@ -8,6 +8,7 @@ export interface Student {
   courseId?: string;
   absenceReason?: string;
   week?: string;
+  ownerId?: string;
 }
 
 export interface CourseStudentRef {
@@ -46,6 +47,7 @@ export interface AppUser {
   createdAt: number;
   activatedAt?: number;
   lastLoginAt?: number;
+  ownerId?: string;
 }
 
 export interface AdminSessionActivity {
@@ -58,6 +60,7 @@ export interface AdminSessionActivity {
   lastActiveTime: number;
   status: 'active' | 'signed_out';
   currentAction?: string;
+  ownerId?: string;
 }
 
 export interface AdminNotification {
@@ -78,6 +81,7 @@ export interface AdminNotification {
   message: string;
   reason?: string;
   courseName?: string;
+  ownerId?: string;
 }
 
 export type SupportInquiryCategory =
@@ -105,6 +109,7 @@ export interface SupportInquiry {
   adminReply?: string;
   repliedAt?: number;
   repliedBy?: string;
+  ownerId?: string;
 }
 
 export interface UserNotification {
@@ -122,6 +127,7 @@ export interface UserNotification {
   createdAt: number;
   read: boolean;
   courseName?: string;
+  ownerId?: string;
 }
 
 export type EmailProviderType = 'resend' | 'smtp' | 'apps_script' | 'none';

@@ -870,10 +870,10 @@ function authorizeMail() {
                   </p>
               </div>
               <div>
-                  <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1 ml-1">Database URL</label>
+                  <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1 ml-1">Backend Database</label>
                   <input 
                       type="text" 
-                      value={isAdmin ? (firebaseDatabaseUrl || 'Configured server-side') : 'Managed by Administrator'} 
+                      value={isAdmin ? (firebaseDatabaseUrl || 'Configured server-side (protected)') : 'Managed by Administrator'} 
                       disabled
                       className="w-full border-2 border-gray-50 bg-gray-100 rounded-2xl p-4 text-xs font-bold text-gray-500 outline-none cursor-not-allowed" 
                   />

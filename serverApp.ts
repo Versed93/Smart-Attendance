@@ -43,9 +43,7 @@ const normalizeEnvString = (raw: string | undefined): string =>
 
 const getFirebaseDbUrlOptional = (): string =>
   normalizeEnvString(
-    process.env.FIREBASE_DATABASE_URL ||
-      process.env.FIREBASE_DB_URL ||
-      process.env.VITE_FIREBASE_DATABASE_URL
+    process.env.FIREBASE_DATABASE_URL || process.env.FIREBASE_DB_URL
   )
     .replace(/\.json$/i, '')
     .replace(/\/+$/, '');
@@ -63,8 +61,7 @@ const getFirebaseDbSecret = (): string =>
     process.env.FIREBASE_DATABASE_SECRET ||
       process.env.FIREBASE_DB_SECRET ||
       process.env.DATABASE_SECRET ||
-      process.env.FIREBASE_SECRET ||
-      process.env.VITE_FIREBASE_DATABASE_SECRET
+      process.env.FIREBASE_SECRET
   );
 
 let resolvedAuthSecret: string | null = null;
@@ -73,11 +70,17 @@ let authSecretPromise: Promise<string> | null = null;
 const ENV_ADMIN_DEFAULT_PASSWORD = normalizeEnvString(process.env.ADMIN_DEFAULT_PASSWORD);
 const HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD =
   Boolean(ENV_ADMIN_DEFAULT_PASSWORD) && validateSignupPassword(ENV_ADMIN_DEFAULT_PASSWORD).valid;
-const DEFAULT_SCRIPT_URL =
-  'https://script.google.com/macros/s/AKfycbwbjXTrbFPRqVA0I-RGc1rV7K7eZ_CkgQujSBVtOtvjDCW1GJYAkxiVlXJzAB_-R_CaLA/exec';
-const CONFIGURED_DEFAULT_SCRIPT_URL =
-  (process.env.APPS_SCRIPT_URL || process.env.GOOGLE_SCRIPT_URL || '').trim() ||
-  'https://script.google.com/macros/s/AKfycbyzokpSE1LO73yKkyUSNb2oAWDohpfQb_ZHx8sBL5mICLkG--gJRxORH4DviDz5J_Tk/exec';
+const CONFIGURED_DEFAULT_SCRIPT_URL = normalizeEnvString(
+  process.env.APPS_SCRIPT_URL || process.env.GOOGLE_SCRIPT_URL
+);
+const isConfiguredScriptUrl = (url: string | undefined): boolean => {
+  const clean = String(url || '').trim();
+  return Boolean(
+    clean &&
+      clean.startsWith('https://script.google.com/') &&
+      !clean.endsWith('/dev')
+  );
+};
 const MAX_PIN_FAILED_ATTEMPTS = 5;
 const RESET_PIN_EXPIRY_MS = 15 * 60 * 1000;
 const RESET_RESEND_COOLDOWN_MS = 60 * 1000;
@@ -310,6 +313,7 @@ function listStoredUsers(usersObj: Record<string, StoredAppUser> | null | undefi
     result.push({
       ...raw,
       id: cleanId,
+      ownerId: (typeof raw.ownerId === 'string' && raw.ownerId.trim()) || cleanId,
       username: cleanUsername,
       email: cleanEmail,
       dbKey: key,
@@ -326,6 +330,7 @@ async function findStoredUserById(userId: string): Promise<NormalizedStoredUser 
     return {
       ...direct,
       id: (typeof direct.id === 'string' && direct.id.trim()) || cleanId,
+      ownerId: (typeof direct.ownerId === 'string' && direct.ownerId.trim()) || cleanId,
       username: direct.username.trim(),
       email: typeof direct.email === 'string' ? direct.email.trim() : '',
       dbKey: cleanId,
@@ -467,6 +472,7 @@ interface QrTokenPayload {
   exp: number;
   courseName: string;
   courseId: string;
+  ownerId?: string;
   week: string;
   sessionKey: string;
   pinRequired: boolean;
@@ -483,6 +489,7 @@ interface CheckinGrantPayload {
   exp: number;
   courseName: string;
   courseId: string;
+  ownerId?: string;
   week: string;
   sessionKey: string;
   pinRequired: boolean;
@@ -497,9 +504,23 @@ interface ClassroomPinConfig {
   pin: string;
   courseName: string;
   week: string;
+  ownerId?: string;
   updatedAt: number;
   updatedBy?: string;
 }
+
+interface StoredOwnedExpiryRecord {
+  ownerId?: string;
+  exp: number;
+}
+
+const readOwnedExpiryMs = (raw: unknown): number => {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw === 'object' && typeof (raw as { exp?: unknown }).exp === 'number') {
+    return (raw as { exp: number }).exp;
+  }
+  return 0;
+};
 
 const activePinCache = new Map<string, { config: ClassroomPinConfig; fetchedAt: number }>();
 const courseRosterCache = new Map<string, { students: PreRegisteredStudent[]; fetchedAt: number }>();
@@ -509,11 +530,16 @@ const checkinGrantLookupCounts = new Map<string, number>();
 const revokedSessionsCache = new Map<string, number>();
 let lastDbMaintenanceAt = 0;
 
-async function revokeSessionRecord(sessionId: string, expMs = Date.now() + SESSION_TTL_MS): Promise<void> {
+async function revokeSessionRecord(
+  sessionId: string,
+  expMs = Date.now() + SESSION_TTL_MS,
+  ownerId = 'admin'
+): Promise<void> {
   const cleanSid = String(sessionId || '').trim();
   if (!isValidRouteId(cleanSid)) return;
+  const cleanOwnerId = String(ownerId || '').trim() || 'admin';
   revokedSessionsCache.set(cleanSid, expMs);
-  await fbPut(`revoked_sessions/${cleanSid}`, expMs).catch(() => { /* ignore */ });
+  await fbPut(`revoked_sessions/${cleanSid}`, { ownerId: cleanOwnerId, exp: expMs }).catch(() => { /* ignore */ });
 }
 
 async function isSessionRevoked(sessionId: string): Promise<boolean> {
@@ -524,8 +550,9 @@ async function isSessionRevoked(sessionId: string): Promise<boolean> {
     if (Date.now() <= cachedExp) return true;
     revokedSessionsCache.delete(cleanSid);
   }
-  const remoteExp = await fbGet<number>(`revoked_sessions/${cleanSid}`).catch(() => null);
-  if (typeof remoteExp === 'number' && remoteExp > 0) {
+  const remoteRaw = await fbGet<number | StoredOwnedExpiryRecord>(`revoked_sessions/${cleanSid}`).catch(() => null);
+  const remoteExp = readOwnedExpiryMs(remoteRaw);
+  if (remoteExp > 0) {
     revokedSessionsCache.set(cleanSid, remoteExp);
     return true;
   }
@@ -555,14 +582,15 @@ function pruneUsedScanNonces(now: number): void {
     void (async () => {
       try {
         const [noncesObj, pinsObj, revokedObj] = await Promise.all([
-          fbGet<Record<string, number>>('used_qr_nonces'),
+          fbGet<Record<string, number | StoredOwnedExpiryRecord>>('used_qr_nonces'),
           fbGet<Record<string, ClassroomPinConfig>>('classroom_pins'),
-          fbGet<Record<string, number>>('revoked_sessions'),
+          fbGet<Record<string, number | StoredOwnedExpiryRecord>>('revoked_sessions'),
         ]);
         if (noncesObj && typeof noncesObj === 'object') {
           const expiredPatch: Record<string, null> = {};
-          for (const [k, exp] of Object.entries(noncesObj)) {
-            if (typeof exp === 'number' && now > exp) {
+          for (const [k, rawVal] of Object.entries(noncesObj)) {
+            const exp = readOwnedExpiryMs(rawVal);
+            if (exp > 0 && now > exp) {
               expiredPatch[k] = null;
             }
           }
@@ -584,8 +612,9 @@ function pruneUsedScanNonces(now: number): void {
         }
         if (revokedObj && typeof revokedObj === 'object') {
           const expiredRevoked: Record<string, null> = {};
-          for (const [k, exp] of Object.entries(revokedObj)) {
-            if (typeof exp === 'number' && now > exp) {
+          for (const [k, rawVal] of Object.entries(revokedObj)) {
+            const exp = readOwnedExpiryMs(rawVal);
+            if (exp > 0 && now > exp) {
               expiredRevoked[k] = null;
               revokedSessionsCache.delete(k);
             }
@@ -665,6 +694,7 @@ async function getOrUpdatePinConfig(params: {
   sessionKey: string;
   courseName: string;
   week: string;
+  ownerId?: string;
   requirePin?: boolean;
   rotatePin?: boolean;
   updatedBy?: string;
@@ -673,13 +703,15 @@ async function getOrUpdatePinConfig(params: {
   const now = Date.now();
   const nextEnabled = params.requirePin !== undefined ? Boolean(params.requirePin) : (existing ? existing.enabled : true);
   const needNewPin = Boolean(params.rotatePin) || !existing || !/^\d{4}$/.test(existing.pin);
+  const nextOwnerId = String(params.ownerId || existing?.ownerId || '').trim() || 'admin';
 
-  if (!existing || nextEnabled !== existing.enabled || needNewPin) {
+  if (!existing || nextEnabled !== existing.enabled || needNewPin || !existing.ownerId) {
     const nextConfig: ClassroomPinConfig = {
       enabled: nextEnabled,
       pin: needNewPin ? generateClassroomPin() : existing.pin,
       courseName: params.courseName,
       week: params.week,
+      ownerId: nextOwnerId,
       updatedAt: now,
       updatedBy: params.updatedBy || existing?.updatedBy,
     };
@@ -987,8 +1019,9 @@ async function ensureAdminUserExists(): Promise<StoredAppUser | null> {
           password: null,
           role: 'admin',
           status: 'active',
+          ownerId: 'admin',
         });
-        return { ...existing, passwordHash: hash, role: 'admin', status: 'active' };
+        return { ...existing, passwordHash: hash, role: 'admin', status: 'active', ownerId: 'admin' };
       }
       if (HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD) {
         const hash = hashPassword(ENV_ADMIN_DEFAULT_PASSWORD);
@@ -997,21 +1030,26 @@ async function ensureAdminUserExists(): Promise<StoredAppUser | null> {
           password: null,
           role: 'admin',
           status: 'active',
+          ownerId: 'admin',
         });
-        return { ...existing, passwordHash: hash, role: 'admin', status: 'active' };
+        return { ...existing, passwordHash: hash, role: 'admin', status: 'active', ownerId: 'admin' };
       }
       return null;
     }
-    if (existing.password) {
-      await fbPatch('app_users/admin', { password: null }).catch(() => { /* ignore */ });
+    const patchAdmin: Record<string, unknown> = {};
+    if (existing.password) patchAdmin.password = null;
+    if (!existing.ownerId) patchAdmin.ownerId = 'admin';
+    if (Object.keys(patchAdmin).length > 0) {
+      await fbPatch('app_users/admin', patchAdmin).catch(() => { /* ignore */ });
     }
-    return existing;
+    return { ...existing, ownerId: existing.ownerId || 'admin' };
   }
   if (!HAS_CUSTOM_ADMIN_DEFAULT_PASSWORD) {
     return null;
   }
   const adminUser: StoredAppUser = {
     id: 'admin',
+    ownerId: 'admin',
     username: 'admin',
     email: '',
     passwordHash: hashPassword(ENV_ADMIN_DEFAULT_PASSWORD),
@@ -1128,12 +1166,15 @@ async function readAttendanceHistoryEntries(): Promise<Array<{ key: string; reco
     .map(([key, record]) => ({ key, record }));
 }
 
-async function upsertAttendanceHistory(incoming: Student[]): Promise<void> {
+async function upsertAttendanceHistory(incoming: Student[], fallbackOwnerId = 'admin'): Promise<void> {
   if (!Array.isArray(incoming) || incoming.length === 0) return;
   const patchMap: Record<string, Student> = {};
   for (const rec of incoming) {
     if (!rec || !rec.studentId || !rec.timestamp) continue;
-    patchMap[toAttendanceHistoryKey(rec)] = rec;
+    patchMap[toAttendanceHistoryKey(rec)] = {
+      ...rec,
+      ownerId: rec.ownerId || fallbackOwnerId || 'admin',
+    };
   }
   if (Object.keys(patchMap).length === 0) return;
   await fbPatch('attendance_history', patchMap).catch(() => { /* ignore */ });
@@ -1145,7 +1186,7 @@ async function postToGoogleScript(
   scriptSecret?: string
 ): Promise<{ ok: boolean; json?: Record<string, unknown>; error?: string }> {
   const cleanUrl = scriptUrl.trim();
-  if (!cleanUrl || cleanUrl === DEFAULT_SCRIPT_URL || !cleanUrl.startsWith('https://script.google.com/') || cleanUrl.endsWith('/dev')) {
+  if (!isConfiguredScriptUrl(cleanUrl)) {
     return {
       ok: false,
       error: 'Google Apps Script /exec URL is not configured or points to a /dev test URL.',
@@ -1320,7 +1361,7 @@ function getEmailDeliveryStatus(scriptUrl?: string): EmailDeliveryStatus {
   }
 
   const cleanScript = (scriptUrl || '').trim();
-  if (cleanScript && cleanScript !== DEFAULT_SCRIPT_URL && !cleanScript.endsWith('/dev')) {
+  if (isConfiguredScriptUrl(cleanScript)) {
     return {
       provider: 'apps_script',
       label: 'Google Apps Script (MailApp)',
@@ -1682,6 +1723,7 @@ async function createUserSystemNotification(params: {
   const notif: UserNotification = {
     id: notifId,
     userId: cleanUid,
+    ownerId: cleanUid,
     type: params.type,
     title: params.title,
     message: params.message,
@@ -1707,6 +1749,7 @@ async function createAdminAlertNotification(params: {
   const notifId = `admalert_${now}_${crypto.randomBytes(3).toString('hex')}`;
   const notif: AdminNotification = {
     id: notifId,
+    ownerId: 'admin',
     type: params.type,
     userId: params.userId || 'system',
     username: params.username || 'System',
@@ -1843,6 +1886,7 @@ async function createActivationNotifications(
 
   const adminNotification: AdminNotification = {
     id: adminNotifId,
+    ownerId: 'admin',
     type: 'account_activated',
     userId: userRecord.id,
     username: userRecord.username,
@@ -1859,6 +1903,7 @@ async function createActivationNotifications(
   const userNotification: UserNotification = {
     id: userNotifId,
     userId: userRecord.id,
+    ownerId: userRecord.id,
     type: 'account_activated',
     title: 'Account Activated',
     message: `Your lecturer account (${userRecord.username}) is now active and ready to use.`,
@@ -1995,6 +2040,13 @@ async function verifySessionTokenWithRecord(
         errorMessage: 'Your session was signed out or revoked.',
       };
     }
+    if (sessionRecord && sessionRecord.ownerId && sessionRecord.ownerId !== payload.uid) {
+      return {
+        auth: undefined as unknown as AuthTokenPayload,
+        errorStatus: 401,
+        errorMessage: 'Session ownership mismatch.',
+      };
+    }
     if (typeof userRecord.sessionsRevokedBefore === 'number' && payload.iat < userRecord.sessionsRevokedBefore) {
       return {
         auth: undefined as unknown as AuthTokenPayload,
@@ -2085,20 +2137,36 @@ async function resolveRosterForCourse(params: {
   const cleanId = (params.courseId || '').trim();
   const cfg = await getAppConfig();
 
+  const coursesObj = await fbGet<Record<string, CourseProfile>>('courses');
+  const allCourses =
+    coursesObj && typeof coursesObj === 'object'
+      ? Object.values(coursesObj)
+          .filter((c): c is CourseProfile => Boolean(c && c.id && c.courseName))
+          .map(normalizeCourse)
+      : [];
+  const matchedById = cleanId ? allCourses.find((c) => c.id === cleanId) || null : null;
+  const effectiveCourseName = matchedById?.sheetName || matchedById?.courseName || cleanCourse;
+  const hasOtherCourseWithSameName = Boolean(
+    matchedById &&
+      allCourses.some((c) => c.id !== matchedById.id && isSameCourse(c, matchedById.courseName))
+  );
+  const skipSharedSheetLookup = Boolean(
+    matchedById && !matchedById.sheetName && hasOtherCourseWithSameName
+  );
+
+  if (skipSharedSheetLookup && matchedById) {
+    return Array.isArray(matchedById.students) ? matchedById.students : [];
+  }
+
   // 1. Check Google Sheets if configured
   let sheetTabMatched = false;
-  if (
-    cfg.integrationType === 'google_sheets' &&
-    cfg.scriptUrl &&
-    cfg.scriptUrl !== DEFAULT_SCRIPT_URL &&
-    !cfg.scriptUrl.endsWith('/dev')
-  ) {
+  if (cfg.integrationType === 'google_sheets' && isConfiguredScriptUrl(cfg.scriptUrl)) {
     try {
       const sheetUrl = buildGoogleScriptUrl(
         cfg.scriptUrl,
         {
           action: 'getCourse',
-          course: cleanCourse || undefined,
+          course: effectiveCourseName || undefined,
           t: String(Date.now()),
         },
         cfg.scriptSecret
@@ -2113,7 +2181,7 @@ async function resolveRosterForCourse(params: {
         };
         if (data?.success) {
           const sheetsArr = Array.isArray(data.sheets) ? data.sheets : [];
-          const targetNorm = normalizeCourseNameKey(cleanCourse);
+          const targetNorm = normalizeCourseNameKey(effectiveCourseName);
           const matchedTab = targetNorm
             ? sheetsArr.find((s) => normalizeCourseNameKey(String(s?.courseName || '')) === targetNorm)
             : undefined;
@@ -2141,7 +2209,9 @@ async function resolveRosterForCourse(params: {
   }
 
   // 2. Check Firebase /courses
-  const coursesObj = await fbGet<Record<string, CourseProfile>>('courses');
+  if (matchedById) {
+    return Array.isArray(matchedById.students) ? matchedById.students : [];
+  }
   if (coursesObj && typeof coursesObj === 'object') {
     const matches = findCoursesMatching(coursesObj, { courseId: cleanId, courseName: cleanCourse });
     if (matches.length > 0) {
@@ -2301,6 +2371,7 @@ export function createApiApp(): express.Express {
       const now = Date.now();
       const adminUser: StoredAppUser = {
         id: 'admin',
+        ownerId: 'admin',
         username: 'admin',
         email: cleanEmail || existing?.email || '',
         passwordHash: hashPassword(password),
@@ -2310,6 +2381,7 @@ export function createApiApp(): express.Express {
         lastLoginAt: now,
       };
       await fbPut('app_users/admin', adminUser);
+      await fbPut('app_config/owner_id', 'admin').catch(() => { /* ignore */ });
       if (cleanEmail) {
         await fbPut('app_config/admin_email', cleanEmail).catch(() => { /* ignore */ });
       }
@@ -2318,6 +2390,7 @@ export function createApiApp(): express.Express {
       const device = getDeviceLabel(String(req.headers['user-agent'] || ''));
       const newSession: AdminSessionActivity = {
         id: sessionId,
+        ownerId: 'admin',
         adminName: 'admin',
         email: adminUser.email || '',
         device,
@@ -2417,6 +2490,7 @@ export function createApiApp(): express.Express {
       const device = getDeviceLabel(String(req.headers['user-agent'] || ''));
       const newSession: AdminSessionActivity = {
         id: sessionId,
+        ownerId: matched.id,
         adminName: matched.username,
         email: matched.email || '',
         device,
@@ -2431,6 +2505,7 @@ export function createApiApp(): express.Express {
         fbPut(`admin_logins/${sessionId}`, newSession),
         fbPatch(`app_users/${matched.dbKey}`, {
           lastLoginAt: now,
+          ownerId: matched.ownerId || matched.id,
           ...(matched.status ? {} : { status: 'active' }),
           ...(matched.id ? { id: matched.id } : {}),
         }),
@@ -2504,6 +2579,7 @@ export function createApiApp(): express.Express {
 
       const newUser: StoredAppUser = {
         id: userId,
+        ownerId: userId,
         username: cleanUser,
         email: cleanEmail,
         passwordHash: hashPassword(password),
@@ -2524,6 +2600,7 @@ export function createApiApp(): express.Express {
       const notifId = `notif_${now}_${crypto.randomBytes(2).toString('hex')}`;
       const notif: AdminNotification = {
         id: notifId,
+        ownerId: 'admin',
         type: 'user_signup',
         userId,
         username: cleanUser,
@@ -2665,6 +2742,7 @@ export function createApiApp(): express.Express {
         const device = getDeviceLabel(String(req.headers['user-agent'] || ''));
         const newSession: AdminSessionActivity = {
           id: sessionId,
+          ownerId: userRecord.id,
           adminName: userRecord.username,
           email: userRecord.email || '',
           device,
@@ -2936,12 +3014,16 @@ export function createApiApp(): express.Express {
 
       const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
       const activeUserSessions = Object.values(sessionsObj).filter(
-        (s) => s && isValidRouteId(s.id) && s.adminName?.toLowerCase() === matched.username.toLowerCase() && s.status !== 'signed_out'
+        (s) =>
+          s &&
+          isValidRouteId(s.id) &&
+          (s.ownerId ? s.ownerId === matched.id : s.adminName?.toLowerCase() === matched.username.toLowerCase()) &&
+          s.status !== 'signed_out'
       );
       if (activeUserSessions.length > 0) {
         await Promise.all(
           activeUserSessions.flatMap((s) => [
-            revokeSessionRecord(s.id, now + SESSION_TTL_MS),
+            revokeSessionRecord(s.id, now + SESSION_TTL_MS, matched.id),
             fbPatch(`admin_logins/${s.id}`, {
               status: 'signed_out',
               lastActiveTime: now,
@@ -3012,6 +3094,7 @@ export function createApiApp(): express.Express {
       const notifId = `delreq_${now}_${crypto.randomBytes(2).toString('hex')}`;
       const notif: AdminNotification = {
         id: notifId,
+        ownerId: 'admin',
         type: 'delete_request',
         userId: matched.id,
         username: matched.username,
@@ -3049,7 +3132,7 @@ export function createApiApp(): express.Express {
     const sid = req.auth?.sid;
     if (sid) {
       await Promise.all([
-        revokeSessionRecord(sid, req.auth?.exp || Date.now() + SESSION_TTL_MS),
+        revokeSessionRecord(sid, req.auth?.exp || Date.now() + SESSION_TTL_MS, req.auth?.uid || 'admin'),
         fbPatch(`admin_logins/${sid}`, {
           status: 'signed_out',
           lastActiveTime: Date.now(),
@@ -3071,6 +3154,7 @@ export function createApiApp(): express.Express {
     const currentAction = String(req.body?.currentAction || 'Dashboard').slice(0, 60);
     await fbPatch(`admin_logins/${auth.sid}`, {
       id: auth.sid,
+      ownerId: auth.uid,
       adminName: auth.username,
       device: getDeviceLabel(String(req.headers['user-agent'] || '')),
       date: new Date(now).toISOString().slice(0, 10),
@@ -3088,16 +3172,17 @@ export function createApiApp(): express.Express {
       const courseName = String(req.query.course || '').trim();
       const courseId = String(req.query.courseId || '').trim();
 
-      if (auth.role !== 'admin') {
-        const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
-        const access = resolveCourseAccess({ coursesObj, courseId, courseName, auth });
-        if (!access.allowed) {
-          res.status(403).json({ success: false, error: 'Access denied for this subject roster.' });
-          return;
-        }
+      const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
+      const access = resolveCourseAccess({ coursesObj, courseId, courseName, auth });
+      if (auth.role !== 'admin' && !access.allowed) {
+        res.status(403).json({ success: false, error: 'Access denied for this subject roster.' });
+        return;
       }
 
-      const students = await resolveRosterForCourse({ courseName, courseId });
+      const students = await resolveRosterForCourse({
+        courseName: access.course?.courseName || courseName,
+        courseId: access.course?.id || (auth.role === 'admin' ? courseId : ''),
+      });
       res.json({ success: true, students });
     } catch {
       res.status(500).json({ success: false, error: 'Failed to load student roster.' });
@@ -3130,19 +3215,19 @@ export function createApiApp(): express.Express {
           res.status(403).json({ success: false, message: 'Cross-origin cookie request blocked.' });
           return;
         }
-        if (verified.auth.role !== 'admin') {
-          const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
-          const access = resolveCourseAccess({
-            coursesObj,
-            courseId: lookupCourseId,
-            courseName: lookupCourseName,
-            auth: verified.auth,
-          });
-          if (!access.allowed) {
-            res.status(403).json({ success: false, message: 'Access denied for this subject.' });
-            return;
-          }
+        const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
+        const access = resolveCourseAccess({
+          coursesObj,
+          courseId: lookupCourseId,
+          courseName: lookupCourseName,
+          auth: verified.auth,
+        });
+        if (verified.auth.role !== 'admin' && !access.allowed) {
+          res.status(403).json({ success: false, message: 'Access denied for this subject.' });
+          return;
         }
+        lookupCourseName = access.course?.courseName || lookupCourseName;
+        lookupCourseId = access.course?.id || (verified.auth.role === 'admin' ? lookupCourseId : '');
       } else {
         const platformCheck = detectSharedPlatformFromMetadata({
           userAgent: String(req.headers['user-agent'] || ''),
@@ -3207,8 +3292,8 @@ export function createApiApp(): express.Express {
         }
         checkinGrantLookupCounts.set(verifiedGrant.nonce, prevLookups + 1);
 
-        lookupCourseName = verifiedGrant.courseName || lookupCourseName;
-        lookupCourseId = verifiedGrant.courseId || lookupCourseId;
+        lookupCourseName = verifiedGrant.courseName || 'General Session';
+        lookupCourseId = verifiedGrant.courseId || '';
       }
 
       const roster = await resolveRosterForCourseCached({
@@ -3251,7 +3336,8 @@ export function createApiApp(): express.Express {
       }
 
       const resolvedCourseName = access.course?.courseName || courseName;
-      const resolvedCourseId = access.course?.id || courseId;
+      const resolvedCourseId = access.course?.id || '';
+      const resolvedOwnerId = (access.course?.ownerId && access.course.ownerId.trim()) || auth.uid;
       const sessionKey = buildPinSessionKey({
         courseName: resolvedCourseName,
         courseId: resolvedCourseId,
@@ -3262,6 +3348,7 @@ export function createApiApp(): express.Express {
         sessionKey,
         courseName: resolvedCourseName,
         week,
+        ownerId: resolvedOwnerId,
         requirePin,
         rotatePin,
         updatedBy: auth.username,
@@ -3285,6 +3372,7 @@ export function createApiApp(): express.Express {
         exp,
         courseName: resolvedCourseName,
         courseId: resolvedCourseId,
+        ownerId: resolvedOwnerId,
         week,
         sessionKey,
         pinRequired: pinConfig.enabled,
@@ -3396,6 +3484,7 @@ export function createApiApp(): express.Express {
         exp: grantExp,
         courseName: payload.courseName,
         courseId: payload.courseId,
+        ...(payload.ownerId ? { ownerId: payload.ownerId } : {}),
         week: payload.week,
         sessionKey: payload.sessionKey,
         pinRequired,
@@ -3516,7 +3605,7 @@ export function createApiApp(): express.Express {
         pruneUsedScanNonces(now);
         const alreadyUsedMem = usedScanNonces.has(verifiedGrant.nonce);
         const alreadyUsedDb = !alreadyUsedMem
-          ? await fbGet<number>(`used_qr_nonces/${verifiedGrant.nonce}`).catch(() => null)
+          ? await fbGet<number | StoredOwnedExpiryRecord>(`used_qr_nonces/${verifiedGrant.nonce}`).catch(() => null)
           : 1;
         if (alreadyUsedMem || alreadyUsedDb) {
           res.status(409).json({
@@ -3527,10 +3616,10 @@ export function createApiApp(): express.Express {
           return;
         }
 
-        // Bind submission to the signed QR's course and week
-        courseName = verifiedGrant.courseName || courseName;
-        courseId = verifiedGrant.courseId || courseId;
-        week = verifiedGrant.week || week;
+        // Strictly bind submission to the signed QR's course and week (no client courseId override)
+        courseName = verifiedGrant.courseName || 'General Session';
+        courseId = verifiedGrant.courseId || '';
+        week = verifiedGrant.week || 'W1';
 
         if (typeof verifiedGrant.geoLat === 'number' && typeof verifiedGrant.geoLng === 'number') {
           const studentLat = Number(req.body?.studentLat);
@@ -3580,7 +3669,10 @@ export function createApiApp(): express.Express {
             checkinGrantPinFailures.set(verifiedGrant.nonce, failCount);
             if (failCount >= 5) {
               usedScanNonces.set(verifiedGrant.nonce, verifiedGrant.exp);
-              void fbPut(`used_qr_nonces/${verifiedGrant.nonce}`, verifiedGrant.exp).catch(() => { /* ignore */ });
+              void fbPut(`used_qr_nonces/${verifiedGrant.nonce}`, {
+                ownerId: verifiedGrant.ownerId || 'admin',
+                exp: verifiedGrant.exp,
+              }).catch(() => { /* ignore */ });
               res.status(429).json({
                 success: false,
                 code: 'GRANT_EXPIRED',
@@ -3596,19 +3688,26 @@ export function createApiApp(): express.Express {
             return;
           }
         }
-      } else if (kioskAuth.role !== 'admin') {
+      }
+
+      let resolvedCourse: CourseProfile | null = null;
+      if (kioskAuth) {
         const access = resolveCourseAccess({ coursesObj, courseId, courseName, auth: kioskAuth });
-        if (!access.allowed) {
+        if (kioskAuth.role !== 'admin' && !access.allowed) {
           res.status(403).json({ success: false, message: 'Access denied for this subject.' });
           return;
         }
+        resolvedCourse = access.course;
+        if (resolvedCourse) {
+          courseName = resolvedCourse.courseName;
+          courseId = resolvedCourse.id;
+        } else if (kioskAuth.role !== 'admin') {
+          courseId = '';
+        }
+      } else {
+        const matchedCourses = findCoursesMatching(coursesObj, { courseId, courseName });
+        resolvedCourse = matchedCourses[0] || null;
       }
-
-      const matchedCourses = findCoursesMatching(coursesObj, { courseId, courseName });
-      const resolvedCourse =
-        (kioskAuth
-          ? matchedCourses.find((c) => canAccessCourse(c, kioskAuth!))
-          : null) || matchedCourses[0] || null;
 
       const roster = await resolveRosterForCourse({ courseName, courseId: resolvedCourse?.id || courseId });
       const normalizeRegName = (val: string) => val.trim().replace(/\s+/g, ' ').toUpperCase();
@@ -3650,6 +3749,11 @@ export function createApiApp(): express.Express {
       }
 
       const resolvedCourseId = resolvedCourse?.id || courseId || undefined;
+      const rowOwnerId =
+        (resolvedCourse?.ownerId && resolvedCourse.ownerId.trim()) ||
+        verifiedGrant?.ownerId ||
+        kioskAuth?.uid ||
+        'admin';
       const timestamp = Date.now();
       const defaultEmail = `${cleanSubmittedId}@student.edu.my`;
       const effectiveEmail =
@@ -3665,19 +3769,23 @@ export function createApiApp(): express.Express {
         courseName,
         ...(resolvedCourseId ? { courseId: resolvedCourseId } : {}),
         week,
+        ownerId: rowOwnerId,
       };
       const pendingKey = toFirebaseKey(`${resolvedCourseId || toCourseKey(courseName)}__${studentKey}`);
 
       await Promise.all([
         fbPut(`pending/${pendingKey}`, studentData),
         fbPut(`live_sessions/${sessionPath}/${studentKey}`, studentData),
-        upsertAttendanceHistory([studentData]),
+        upsertAttendanceHistory([studentData], rowOwnerId),
       ]);
 
       if (verifiedGrant) {
         checkinGrantPinFailures.delete(verifiedGrant.nonce);
         usedScanNonces.set(verifiedGrant.nonce, verifiedGrant.exp);
-        void fbPut(`used_qr_nonces/${verifiedGrant.nonce}`, verifiedGrant.exp).catch(() => { /* ignore */ });
+        void fbPut(`used_qr_nonces/${verifiedGrant.nonce}`, {
+          ownerId: rowOwnerId,
+          exp: verifiedGrant.exp,
+        }).catch(() => { /* ignore */ });
       }
 
       const cfg = await getAppConfig();
@@ -3729,6 +3837,11 @@ export function createApiApp(): express.Express {
 
       const ownedCourseIds = new Set(scopedCourses.map((c) => c.id));
       const ownedCourseNames = new Set(scopedCourses.map((c) => normalizeCourseNameKey(c.courseName)));
+      const otherCourseNames = new Set(
+        allCourses
+          .filter((c) => !canAccessCourse(c, auth))
+          .map((c) => normalizeCourseNameKey(c.courseName))
+      );
       const allHistory: Student[] = Array.isArray(historyRaw)
         ? historyRaw.filter((h) => h && h.studentId && h.timestamp)
         : historyRaw && typeof historyRaw === 'object'
@@ -3738,11 +3851,16 @@ export function createApiApp(): express.Express {
       const scopedHistory = (
         auth.role === 'admin'
           ? allHistory
-          : allHistory.filter((h) =>
-              h.courseId
-                ? ownedCourseIds.has(h.courseId)
-                : ownedCourseNames.has(normalizeCourseNameKey(h.courseName || ''))
-            )
+          : allHistory.filter((h) => {
+              if (h.courseId) {
+                return ownedCourseIds.has(h.courseId);
+              }
+              if (h.ownerId) {
+                return h.ownerId === auth.uid;
+              }
+              const nameKey = normalizeCourseNameKey(h.courseName || '');
+              return ownedCourseNames.has(nameKey) && !otherCourseNames.has(nameKey);
+            })
       ).sort((a, b) => b.timestamp - a.timestamp);
 
       const allUserRecords = listStoredUsers(usersObj);
@@ -3788,7 +3906,7 @@ export function createApiApp(): express.Express {
       const userNotifications: UserNotification[] =
         userNotifsObj && typeof userNotifsObj === 'object'
           ? Object.values(userNotifsObj)
-              .filter((n) => n && n.id)
+              .filter((n) => n && n.id && (!n.ownerId || n.ownerId === auth.uid) && (!n.userId || n.userId === auth.uid))
               .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
           : [];
 
@@ -3799,20 +3917,24 @@ export function createApiApp(): express.Express {
               .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
           : [];
 
+      const rawUserPref = userPref as ({ activeCourse?: string; selectedWeek?: string; ownerId?: string } | null);
+      const scopedUserPref =
+        rawUserPref && (!rawUserPref.ownerId || rawUserPref.ownerId === auth.uid)
+          ? rawUserPref
+          : null;
+
       res.json({
         success: true,
+        currentSessionId: auth.sid || '',
         user: { id: auth.uid, username: auth.username, role: auth.role },
         config: {
           scriptUrl: auth.role === 'admin' ? cfg.scriptUrl : '',
-          scriptConfigured: Boolean(
-            cfg.scriptUrl &&
-              cfg.scriptUrl !== DEFAULT_SCRIPT_URL &&
-              !cfg.scriptUrl.trim().endsWith('/dev')
-          ),
+          scriptConfigured: isConfiguredScriptUrl(cfg.scriptUrl),
           scriptSecret: '',
           scriptSecretConfigured: Boolean(cfg.scriptSecret),
           scriptSecretFromEnv: auth.role === 'admin' ? cfg.scriptSecretFromEnv : false,
-          databaseUrl: auth.role === 'admin' ? getFirebaseDbUrlOptional() : '',
+          databaseUrl: '',
+          firebaseConfigured: auth.role === 'admin' ? Boolean(getFirebaseDbUrlOptional()) : false,
           integrationType: cfg.integrationType,
           adminEmail: auth.role === 'admin' ? cfg.adminEmail : '',
           airtableConfigured: auth.role === 'admin' ? Boolean(cfg.airtableToken && cfg.airtableBaseId) : false,
@@ -3822,7 +3944,7 @@ export function createApiApp(): express.Express {
           emailDelivery: auth.role === 'admin' ? getEmailDeliveryStatus(cfg.scriptUrl) : undefined,
         },
         courses: scopedCourses,
-        userPref: userPref || null,
+        userPref: scopedUserPref,
         history: scopedHistory,
         users: sanitizedUsers,
         coLecturerOptions,
@@ -3847,12 +3969,12 @@ export function createApiApp(): express.Express {
         res.status(400).json({ success: false, error: 'Google Sheets integration is not active.' });
         return;
       }
-      if (!cfg.scriptUrl || cfg.scriptUrl === DEFAULT_SCRIPT_URL) {
+      if (!cfg.scriptUrl) {
         res.status(400).json({ success: false, error: 'Configure Google Sheets Apps Script URL in Settings first.' });
         return;
       }
-      if (cfg.scriptUrl.trim().endsWith('/dev')) {
-        res.status(400).json({ success: false, error: 'Apps Script URL uses /dev. Deploy as Web App and paste the /exec URL in Settings.' });
+      if (!isConfiguredScriptUrl(cfg.scriptUrl)) {
+        res.status(400).json({ success: false, error: 'Apps Script URL uses /dev or is invalid. Deploy as Web App and paste the /exec URL in Settings.' });
         return;
       }
 
@@ -3993,17 +4115,8 @@ export function createApiApp(): express.Express {
         }
 
         if (ownedByOtherInSheet) {
-          const safeOwnerDisplay =
-            sheetOwner.matchedUsers.length > 0
-              ? sheetOwner.matchedUsers.map((u) => u.username).join(', ')
-              : otherCourse?.createdBy || 'Another Lecturer';
-          sanitizedSheets.push({
-            sheetName: cleanSheetName,
-            courseName: cleanCourse,
-            owner: safeOwnerDisplay,
-            ownerExplicit: true,
-            students: [],
-          });
+          // Do not send other lecturers' sheet tabs, rosters, or identities to non-admin users.
+          continue;
         } else {
           sanitizedSheets.push({
             sheetName: cleanSheetName,
@@ -4032,7 +4145,7 @@ export function createApiApp(): express.Express {
       res.status(400).json({ success: false, error: 'Valid Notification ID is required.' });
       return;
     }
-    await fbPatch(`user_notifications/${auth.uid}/${notifId}`, { read: true });
+    await fbPatch(`user_notifications/${auth.uid}/${notifId}`, { read: true, ownerId: auth.uid });
     res.json({ success: true });
   });
 
@@ -4042,7 +4155,7 @@ export function createApiApp(): express.Express {
     await Promise.all(
       Object.values(notifsObj)
         .filter((n) => n && !n.read && isValidRouteId(n.id))
-        .map((n) => fbPatch(`user_notifications/${auth.uid}/${n.id}`, { read: true }))
+        .map((n) => fbPatch(`user_notifications/${auth.uid}/${n.id}`, { read: true, ownerId: auth.uid }))
     );
     res.json({ success: true });
   });
@@ -4058,6 +4171,7 @@ export function createApiApp(): express.Express {
     const activeCourse = String(req.body?.activeCourse || '').trim();
     const selectedWeek = String(req.body?.selectedWeek || 'W1').trim();
     await fbPatch(`user_preferences/${auth.uid}`, {
+      ownerId: auth.uid,
       activeCourse,
       selectedWeek,
       updatedAt: Date.now(),
@@ -4070,7 +4184,7 @@ export function createApiApp(): express.Express {
     try {
       const auth = req.auth!;
       const cleanName = String(req.body?.courseName || '').trim();
-      const initialStudents = Array.isArray(req.body?.students) ? (req.body.students as PreRegisteredStudent[]) : [];
+      const initialStudents = normalizeStudentsList(req.body?.students);
       const selectedWeek = String(req.body?.selectedWeek || 'W1').trim() || 'W1';
       const requestedOwnerId = auth.role === 'admin' && typeof req.body?.ownerId === 'string'
         ? req.body.ownerId.trim()
@@ -4133,6 +4247,7 @@ export function createApiApp(): express.Express {
 
       await fbPut(`courses/${finalId}`, newCourse);
       await fbPatch(`user_preferences/${auth.uid}`, {
+        ownerId: auth.uid,
         activeCourse: newCourse.courseName,
         selectedWeek: newCourse.selectedWeek,
         updatedAt: now,
@@ -4217,7 +4332,9 @@ export function createApiApp(): express.Express {
           selectedWeek: typeof req.body?.selectedWeek === 'string' && req.body.selectedWeek.trim()
             ? req.body.selectedWeek.trim()
             : normalized.selectedWeek,
-          students: Array.isArray(req.body?.students) ? req.body.students : normalized.students,
+          students: Array.isArray(req.body?.students)
+            ? normalizeStudentsList(req.body.students)
+            : normalized.students,
           sheetName: typeof req.body?.sheetName === 'string' ? req.body.sheetName : normalized.sheetName,
           ownerId: normalized.ownerId || auth.uid,
           createdBy: normalized.createdBy || auth.username,
@@ -4234,12 +4351,17 @@ export function createApiApp(): express.Express {
         res.status(404).json({ success: false, error: 'Course not found.' });
         return;
       }
+      const expectedKey = toCourseKey(cleanName);
+      if (auth.role !== 'admin' && courseId !== expectedKey && !courseId.startsWith(`${expectedKey}__`)) {
+        res.status(400).json({ success: false, error: 'Invalid Course ID for subject name.' });
+        return;
+      }
       const now = Date.now();
       const created: CourseProfile = {
         id: courseId,
         courseName: cleanName,
-        selectedWeek: String(req.body?.selectedWeek || 'W1'),
-        students: Array.isArray(req.body?.students) ? req.body.students : [],
+        selectedWeek: String(req.body?.selectedWeek || 'W1').trim() || 'W1',
+        students: normalizeStudentsList(req.body?.students),
         ownerId: auth.uid,
         createdBy: auth.username,
         sharedWith: [],
@@ -4337,9 +4459,9 @@ export function createApiApp(): express.Express {
           continue;
         }
 
-        // If subject already exists in the system under another lecturer, never duplicate or re-sync
+        // If subject already exists in the system under another lecturer, never duplicate or leak owner identity to non-admins
         if (otherCourse) {
-          const ownerName = otherCourse.createdBy || 'another lecturer';
+          const ownerName = auth.role === 'admin' ? (otherCourse.createdBy || 'another lecturer') : 'Another Lecturer';
           results.push({
             courseName: cleanName,
             status: auth.role === 'admin' ? 'other_managed' : 'other',
@@ -4347,7 +4469,7 @@ export function createApiApp(): express.Express {
             ownerId: auth.role === 'admin' ? otherCourse.ownerId : undefined,
             ownerLabel: ownerName,
             sharedWith: auth.role === 'admin' ? (otherCourse.sharedWith || []) : undefined,
-            reason: auth.role === 'admin' ? `Already synced (Owner: ${ownerName})` : `Owned by ${ownerName}`,
+            reason: auth.role === 'admin' ? `Already synced (Owner: ${ownerName})` : 'Owned by another lecturer',
           });
           continue;
         }
@@ -4361,8 +4483,8 @@ export function createApiApp(): express.Express {
                 courseName: cleanName,
                 status: 'other',
                 alreadySynced: false,
-                ownerLabel: sheetOwner.displayLabel,
-                reason: `Assigned to ${sheetOwner.displayLabel} in Google Sheet`,
+                ownerLabel: 'Another Lecturer',
+                reason: 'Assigned to another lecturer in Google Sheet',
               });
             } else {
               results.push({
@@ -4452,23 +4574,26 @@ export function createApiApp(): express.Express {
 
         if (existingCourse) {
           if (!allowUpdateExisting) {
-            const ownerName = existingCourse.createdBy || 'another lecturer';
+            const canViewOwner = auth.role === 'admin' || canAccessCourse(existingCourse, auth);
+            const ownerName = canViewOwner ? (existingCourse.createdBy || 'another lecturer') : 'Another Lecturer';
             skippedCourses.push({
               courseName: cleanName,
               owner: ownerName,
               reason: canAccessCourse(existingCourse, auth)
                 ? 'Already exists in Subjects (not re-synced)'
-                : `Already owned by ${ownerName}`,
+                : canViewOwner
+                  ? `Already owned by ${ownerName}`
+                  : 'Owned by another lecturer',
             });
             continue;
           }
 
           if (!canAccessCourse(existingCourse, auth)) {
-            const ownerName = existingCourse.createdBy || 'another lecturer';
+            const ownerName = auth.role === 'admin' ? (existingCourse.createdBy || 'another lecturer') : 'Another Lecturer';
             skippedCourses.push({
               courseName: cleanName,
               owner: ownerName,
-              reason: `Already owned by ${ownerName}`,
+              reason: auth.role === 'admin' ? `Already owned by ${ownerName}` : 'Owned by another lecturer',
             });
             continue;
           }
@@ -4477,8 +4602,8 @@ export function createApiApp(): express.Express {
             if (!doesAuthMatchSheetOwner(sheetOwner.tokens, auth, authUser) && !isDirectOwnerOrShared(existingCourse, auth)) {
               skippedCourses.push({
                 courseName: cleanName,
-                owner: sheetOwner.displayLabel,
-                reason: `Assigned to ${sheetOwner.displayLabel} in Google Sheet`,
+                owner: 'Another Lecturer',
+                reason: 'Assigned to another lecturer in Google Sheet',
               });
               continue;
             }
@@ -4487,6 +4612,7 @@ export function createApiApp(): express.Express {
           const cleanSheetName = typeof tab.sheetName === 'string' ? tab.sheetName.trim() : '';
           const updated: CourseProfile = {
             ...existingCourse,
+            ownerId: existingCourse.ownerId || auth.uid,
             sheetName: cleanSheetName || existingCourse.sheetName,
             students,
             updatedAt: now,
@@ -4500,8 +4626,8 @@ export function createApiApp(): express.Express {
           if (!doesAuthMatchSheetOwner(sheetOwner.tokens, auth, authUser)) {
             skippedCourses.push({
               courseName: cleanName,
-              owner: sheetOwner.displayLabel,
-              reason: `Assigned to ${sheetOwner.displayLabel} in Google Sheet`,
+              owner: 'Another Lecturer',
+              reason: 'Assigned to another lecturer in Google Sheet',
             });
             continue;
           }
@@ -4885,9 +5011,24 @@ export function createApiApp(): express.Express {
         matchedCourse: access.course,
       });
       const data = await fbGet<Record<string, Student>>(`live_sessions/${sessionPath}`);
-      const students = data && typeof data === 'object'
-        ? Object.values(data).sort((a, b) => b.timestamp - a.timestamp)
-        : [];
+      const accessibleCourseIds = new Set(
+        Object.values(coursesObj)
+          .filter((c) => c && c.id)
+          .map(normalizeCourse)
+          .filter((c) => canAccessCourse(c, auth))
+          .map((c) => c.id)
+      );
+      const rawStudents = data && typeof data === 'object' ? Object.values(data) : [];
+      const students = (
+        auth.role === 'admin'
+          ? rawStudents
+          : rawStudents.filter((s) => {
+              if (!s) return false;
+              if (s.courseId && !accessibleCourseIds.has(s.courseId)) return false;
+              if (!s.courseId && s.ownerId && s.ownerId !== auth.uid) return false;
+              return true;
+            })
+      ).sort((a, b) => b.timestamp - a.timestamp);
       res.json({ success: true, students });
     } catch {
       res.status(500).json({ success: false, error: 'Failed to fetch live attendance.' });
@@ -4944,6 +5085,7 @@ export function createApiApp(): express.Express {
       }
 
       const resolvedCourseId = access.course?.id || courseId || undefined;
+      const rowOwnerId = (access.course?.ownerId && access.course.ownerId.trim()) || auth.uid;
       const timestamp = overrideTimestamp || Date.now();
       const studentData: Student = {
         name,
@@ -4955,13 +5097,14 @@ export function createApiApp(): express.Express {
         ...(resolvedCourseId ? { courseId: resolvedCourseId } : {}),
         absenceReason,
         week,
+        ownerId: rowOwnerId,
       };
       const pendingKey = toFirebaseKey(`${resolvedCourseId || toCourseKey(studentData.courseName)}__${studentKey}`);
 
       await Promise.all([
         fbPut(`pending/${pendingKey}`, studentData),
         fbPut(`live_sessions/${sessionPath}/${studentKey}`, studentData),
-        upsertAttendanceHistory([studentData]),
+        upsertAttendanceHistory([studentData], rowOwnerId),
       ]);
 
       const cfg = await getAppConfig();
@@ -5015,29 +5158,55 @@ export function createApiApp(): express.Express {
         res.status(403).json({ success: false, error: 'You do not have permission to update attendance for this subject.' });
         return;
       }
-      if (auth.role !== 'admin') {
-        for (const rec of records) {
-          if (rec?.courseName) {
-            const recAccess = resolveCourseAccess({ coursesObj, courseName: rec.courseName, auth });
-            if (!recAccess.allowed) {
-              res.status(403).json({ success: false, error: 'You do not have permission to update attendance for one or more subjects.' });
-              return;
-            }
-          }
-        }
-      }
 
       const sessionPath = buildLiveSessionPath({
         courseName: access.course?.courseName || courseName,
         courseId: access.course?.id || courseId,
         matchedCourse: access.course,
       });
-      const resolvedBulkCourseId = access.course?.id || courseId || undefined;
-      const enrichedRecords: Student[] = records.map((r) => ({
-        ...r,
-        status: String(r.status || 'P').trim().toUpperCase(),
-        ...(r.courseId || resolvedBulkCourseId ? { courseId: r.courseId || resolvedBulkCourseId } : {}),
-      }));
+      const resolvedBulkCourseId = access.course?.id || (auth.role === 'admin' ? courseId : '') || undefined;
+      const enrichedRecords: Student[] = [];
+      for (const r of records) {
+        const recAccess = resolveCourseAccess({
+          coursesObj,
+          courseId: String(r?.courseId || courseId || '').trim(),
+          courseName: String(r?.courseName || courseName || '').trim(),
+          auth,
+        });
+        if (!recAccess.allowed || (auth.role !== 'admin' && !recAccess.course)) {
+          res.status(403).json({ success: false, error: 'You do not have permission to update attendance for one or more subjects.' });
+          return;
+        }
+        const cleanSid = normalizeStudentId(String(r?.studentId || ''));
+        if (!cleanSid) continue;
+        const st = String(r?.status || 'P').trim().toUpperCase();
+        const recCourseId = recAccess.course?.id || resolvedBulkCourseId;
+        const recCourseName = recAccess.course?.courseName || String(r?.courseName || courseName || 'General Session').trim();
+        const recOwnerId = (recAccess.course?.ownerId && recAccess.course.ownerId.trim()) || auth.uid;
+        const recWeek = String(r?.week || week || 'W1').trim().toUpperCase() || 'W1';
+        const recTimestamp = Number.isFinite(Number(r?.timestamp)) ? Number(r.timestamp) : Date.now();
+        enrichedRecords.push({
+          name: String(r?.name || 'Unknown').trim().toUpperCase() || 'UNKNOWN',
+          studentId: cleanSid,
+          email: typeof r?.email === 'string' && r.email.trim() ? r.email.trim() : `${cleanSid}@student.edu.my`,
+          status: st,
+          timestamp: recTimestamp,
+          courseName: recCourseName,
+          ...(recCourseId ? { courseId: recCourseId } : {}),
+          ...(st === 'P'
+            ? { absenceReason: '' }
+            : typeof r?.absenceReason === 'string' && r.absenceReason.trim()
+              ? { absenceReason: r.absenceReason.trim() }
+              : {}),
+          week: recWeek,
+          ownerId: recOwnerId,
+        });
+      }
+      if (enrichedRecords.length === 0) {
+        res.json({ success: true });
+        return;
+      }
+
       const pendingKeys = enrichedRecords
         .map((r) => {
           const sk = toStudentFirebaseKey(r.studentId || '');
@@ -5053,7 +5222,7 @@ export function createApiApp(): express.Express {
             fbPut(`live_sessions/${sessionPath}/${key}`, r),
           ];
         }),
-        upsertAttendanceHistory(enrichedRecords),
+        upsertAttendanceHistory(enrichedRecords, auth.uid),
       ]);
 
       const cfg = await getAppConfig();
@@ -5098,29 +5267,47 @@ export function createApiApp(): express.Express {
         res.status(403).json({ success: false, error: 'You do not have permission to remove students from this subject.' });
         return;
       }
-      if (auth.role !== 'admin') {
-        for (const rem of removals) {
-          if (rem?.courseName) {
-            const recAccess = resolveCourseAccess({ coursesObj, courseId: rem.courseId || courseId, courseName: rem.courseName, auth });
-            if (!recAccess.allowed) {
-              res.status(403).json({ success: false, error: 'You do not have permission to modify one or more subjects.' });
-              return;
-            }
-          }
-        }
-      }
 
       const sessionPath = buildLiveSessionPath({
         courseName: access.course?.courseName || courseName,
         courseId: access.course?.id || courseId,
         matchedCourse: access.course,
       });
-      const resolvedRemoveCourseId = access.course?.id || courseId || undefined;
-      const enrichedRemovals: Student[] = removals.map((r) => ({
-        ...r,
-        status: 'A',
-        ...(r.courseId || resolvedRemoveCourseId ? { courseId: r.courseId || resolvedRemoveCourseId } : {}),
-      }));
+      const resolvedRemoveCourseId = access.course?.id || (auth.role === 'admin' ? courseId : '') || undefined;
+      const enrichedRemovals: Student[] = [];
+      for (const r of removals) {
+        const recAccess = resolveCourseAccess({
+          coursesObj,
+          courseId: String(r?.courseId || courseId || '').trim(),
+          courseName: String(r?.courseName || courseName || '').trim(),
+          auth,
+        });
+        if (!recAccess.allowed || (auth.role !== 'admin' && !recAccess.course)) {
+          res.status(403).json({ success: false, error: 'You do not have permission to modify one or more subjects.' });
+          return;
+        }
+        const rawId = String(r?.studentId || '').trim();
+        const cleanSid = normalizeStudentId(rawId);
+        if (!cleanSid) continue;
+        const recCourseId = recAccess.course?.id || resolvedRemoveCourseId;
+        const recCourseName = recAccess.course?.courseName || String(r?.courseName || courseName || 'General Session').trim();
+        const recOwnerId = (recAccess.course?.ownerId && recAccess.course.ownerId.trim()) || auth.uid;
+        const recTimestamp = Number.isFinite(Number(r?.timestamp)) ? Number(r.timestamp) : Date.now();
+        enrichedRemovals.push({
+          name: String(r?.name || 'Unknown').trim().toUpperCase() || 'UNKNOWN',
+          studentId: cleanSid,
+          email: typeof r?.email === 'string' && r.email.trim() ? r.email.trim() : `${cleanSid}@student.edu.my`,
+          status: 'A',
+          timestamp: recTimestamp,
+          courseName: recCourseName,
+          ...(recCourseId ? { courseId: recCourseId } : {}),
+          absenceReason: typeof r?.absenceReason === 'string' && r.absenceReason.trim()
+            ? r.absenceReason.trim()
+            : 'Lecturer Override',
+          week: String(r?.week || 'W1').trim().toUpperCase() || 'W1',
+          ownerId: recOwnerId,
+        });
+      }
       const pendingKeys = enrichedRemovals
         .map((r) => {
           const sk = toStudentFirebaseKey(r.studentId || '');
@@ -5142,11 +5329,11 @@ export function createApiApp(): express.Express {
           }
           return tasks;
         }),
-        upsertAttendanceHistory(enrichedRemovals),
+        upsertAttendanceHistory(enrichedRemovals, auth.uid),
       ]);
 
       const cfg = await getAppConfig();
-      if (cfg.integrationType === 'google_sheets' && cfg.scriptUrl && enrichedRemovals.length > 0) {
+      if (cfg.integrationType === 'google_sheets' && cfg.scriptUrl) {
         void postToGoogleScript(
           cfg.scriptUrl,
           enrichedRemovals.map((r) => formatCloudPayload(r, r.week || 'W1'))
@@ -5196,6 +5383,7 @@ export function createApiApp(): express.Express {
       }
 
       const resolvedMatrixCourseId = access.course?.id || courseId || undefined;
+      const rowOwnerId = (access.course?.ownerId && access.course.ownerId.trim()) || auth.uid;
       const timestamp = Date.now();
       const record: Student = {
         studentId,
@@ -5207,12 +5395,13 @@ export function createApiApp(): express.Express {
         ...(resolvedMatrixCourseId ? { courseId: resolvedMatrixCourseId } : {}),
         absenceReason: status === 'P' ? '' : (absenceReason || undefined),
         week,
+        ownerId: rowOwnerId,
       };
       const pendingKey = toFirebaseKey(`${resolvedMatrixCourseId || toCourseKey(record.courseName)}__${studentKey}`);
 
       const writes: Promise<void>[] = [
         fbPut(`pending/${pendingKey}`, record),
-        upsertAttendanceHistory([record]),
+        upsertAttendanceHistory([record], rowOwnerId),
       ];
 
       if (updateLiveSession) {
@@ -5281,21 +5470,27 @@ export function createApiApp(): express.Express {
 
       let allowedCourseIds: Set<string> | null = null;
       let allowedCourses: Set<string> | null = null;
+      let otherCourses: Set<string> | null = null;
       if (auth.role !== 'admin') {
         const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
-        const accessible = Object.values(coursesObj).filter(
-          (c) => c && c.courseName && canAccessCourse(normalizeCourse(c), auth)
-        );
+        const allList = Object.values(coursesObj).filter((c) => c && c.courseName).map(normalizeCourse);
+        const accessible = allList.filter((c) => canAccessCourse(c, auth));
         allowedCourseIds = new Set(accessible.map((c) => c.id));
         allowedCourses = new Set(accessible.map((c) => normalizeCourseNameKey(c.courseName)));
+        otherCourses = new Set(
+          allList.filter((c) => !canAccessCourse(c, auth)).map((c) => normalizeCourseNameKey(c.courseName))
+        );
       }
 
       const deletePatch: Record<string, null> = {};
       for (const { key, record } of entries) {
         if (record.timestamp === timestamp && (record.studentId === studentId || normalizeStudentId(record.studentId) === normId)) {
+          const nameKey = normalizeCourseNameKey(record.courseName || '');
           const hasPermission = record.courseId
             ? Boolean(allowedCourseIds?.has(record.courseId))
-            : Boolean(allowedCourses?.has(normalizeCourseNameKey(record.courseName || '')));
+            : record.ownerId
+              ? record.ownerId === auth.uid
+              : Boolean(allowedCourses?.has(nameKey) && !otherCourses?.has(nameKey));
           if (allowedCourses && !hasPermission) {
             res.status(403).json({ success: false, error: 'You do not have permission to delete this history record.' });
             return;
@@ -5321,17 +5516,22 @@ export function createApiApp(): express.Express {
         return;
       }
       const coursesObj = (await fbGet<Record<string, CourseProfile>>('courses')) || {};
-      const accessible = Object.values(coursesObj).filter(
-        (c) => c && c.courseName && canAccessCourse(normalizeCourse(c), auth)
-      );
+      const allList = Object.values(coursesObj).filter((c) => c && c.courseName).map(normalizeCourse);
+      const accessible = allList.filter((c) => canAccessCourse(c, auth));
       const ownedCourseIds = new Set(accessible.map((c) => c.id));
       const ownedNames = new Set(accessible.map((c) => normalizeCourseNameKey(c.courseName)));
+      const otherNames = new Set(
+        allList.filter((c) => !canAccessCourse(c, auth)).map((c) => normalizeCourseNameKey(c.courseName))
+      );
       const entries = await readAttendanceHistoryEntries();
       const deletePatch: Record<string, null> = {};
       for (const { key, record } of entries) {
+        const nameKey = normalizeCourseNameKey(record.courseName || '');
         const hasPermission = record.courseId
           ? ownedCourseIds.has(record.courseId)
-          : ownedNames.has(normalizeCourseNameKey(record.courseName || ''));
+          : record.ownerId
+            ? record.ownerId === auth.uid
+            : ownedNames.has(nameKey) && !otherNames.has(nameKey);
         if (hasPermission) {
           deletePatch[key] = null;
         }
@@ -5368,10 +5568,11 @@ export function createApiApp(): express.Express {
         courseName,
         absenceReason: '',
         week,
+        ownerId: (access.course?.ownerId && access.course.ownerId.trim()) || auth.uid,
       };
       const cfg = await getAppConfig();
       if (cfg.integrationType === 'google_sheets') {
-        if (!cfg.scriptUrl || cfg.scriptUrl === DEFAULT_SCRIPT_URL) {
+        if (!isConfiguredScriptUrl(cfg.scriptUrl)) {
           res.status(400).json({ success: false, message: 'Google Apps Script URL is not configured.' });
           return;
         }
@@ -5424,7 +5625,8 @@ export function createApiApp(): express.Express {
               courseName: rec.courseName || '',
               auth,
             });
-            if (access.allowed && access.course) {
+            const ownedDirect = !rec.courseId && rec.ownerId && rec.ownerId === auth.uid;
+            if (ownedDirect || (access.allowed && access.course)) {
               scoped[key] = rec;
             }
           }
@@ -5477,7 +5679,8 @@ export function createApiApp(): express.Express {
               courseName: rec.courseName || '',
               auth,
             });
-            if (access.allowed && access.course) {
+            const ownedDirect = !rec.courseId && rec.ownerId && rec.ownerId === auth.uid;
+            if (ownedDirect || (access.allowed && access.course)) {
               scopedEntries.push([key, rec]);
             }
           }
@@ -5517,7 +5720,7 @@ export function createApiApp(): express.Express {
         });
         return;
       }
-      if (!cfg.scriptUrl || cfg.scriptUrl === DEFAULT_SCRIPT_URL) {
+      if (!isConfiguredScriptUrl(cfg.scriptUrl)) {
         res.status(400).json({ success: false, message: 'Google Apps Script URL is not configured.', syncedCount: 0, errorCount: 0, total: 0 });
         return;
       }
@@ -5566,6 +5769,8 @@ export function createApiApp(): express.Express {
   // 14. Admin-Only Endpoints
   app.patch('/api/admin/config', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     try {
+      const auth = req.auth!;
+      await fbPut('app_config/owner_id', auth.uid).catch(() => { /* ignore */ });
       const updates: Record<string, unknown> = {};
       if (typeof req.body?.scriptUrl === 'string') {
         const trimmed = req.body.scriptUrl.trim();
@@ -5674,7 +5879,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      if (!cfg.scriptUrl || cfg.scriptUrl === DEFAULT_SCRIPT_URL || cfg.scriptUrl.endsWith('/dev')) {
+      if (!isConfiguredScriptUrl(cfg.scriptUrl)) {
         const failMsg =
           'No email service configured yet. Deploy your Google Apps Script /exec URL in Settings, or use the Copy Link button for pending accounts.';
         await createEmailDeliveryFailureAlert({
@@ -5743,6 +5948,171 @@ export function createApiApp(): express.Express {
     } catch {
       res.json({ success: false, message: 'Server error while sending test email.' });
     }
+  });
+
+  const ONLINE_STATUS_THRESHOLD_MS = 90 * 1000;
+
+  const doesSessionBelongToUser = (s: AdminSessionActivity | null | undefined, user: Pick<NormalizedStoredUser, 'id' | 'username'>): boolean => {
+    if (!s) return false;
+    if (s.ownerId) return s.ownerId === user.id;
+    return s.adminName?.trim().toLowerCase() === user.username.trim().toLowerCase();
+  };
+
+  const getUserLivePresence = (
+    user: Pick<NormalizedStoredUser, 'id' | 'username'>,
+    sessionsList: AdminSessionActivity[],
+    now: number
+  ): 'online' | 'idle' | 'signed_out' => {
+    const userSessions = sessionsList.filter((s) => doesSessionBelongToUser(s, user));
+    const hasOnline = userSessions.some(
+      (s) => s.status === 'active' && now - (s.lastActiveTime || s.loginTime || 0) <= ONLINE_STATUS_THRESHOLD_MS
+    );
+    if (hasOnline) return 'online';
+    const hasIdle = userSessions.some(
+      (s) => s.status === 'active' && now - (s.lastActiveTime || s.loginTime || 0) > ONLINE_STATUS_THRESHOLD_MS
+    );
+    if (hasIdle) return 'idle';
+    return 'signed_out';
+  };
+
+  app.post('/api/admin/users/sign-out-by-status', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const targetStatus = String(req.body?.status || '').trim().toLowerCase();
+    if (targetStatus !== 'online' && targetStatus !== 'idle') {
+      res.status(400).json({ success: false, error: 'Status must be "online" or "idle".' });
+      return;
+    }
+    const [usersObj, sessionsObj] = await Promise.all([
+      fbGet<Record<string, StoredAppUser>>('app_users'),
+      fbGet<Record<string, AdminSessionActivity>>('admin_logins'),
+    ]);
+    const now = Date.now();
+    const sessionsList = Object.values(sessionsObj || {});
+    const targetUsers = listStoredUsers(usersObj).filter((u) => {
+      const isBuiltInAdmin = u.role === 'admin' || u.username.toLowerCase() === 'admin';
+      if (isBuiltInAdmin || u.id === auth.uid) return false;
+      if (u.status && u.status !== 'active') return false;
+      return getUserLivePresence(u, sessionsList, now) === targetStatus;
+    });
+
+    let revokedSessions = 0;
+    await Promise.all(
+      targetUsers.flatMap((u) => {
+        const matchingSessions = sessionsList.filter(
+          (s) =>
+            s &&
+            isValidRouteId(s.id) &&
+            s.id !== auth.sid &&
+            doesSessionBelongToUser(s, u) &&
+            s.status !== 'signed_out'
+        );
+        revokedSessions += matchingSessions.length;
+        return [
+          fbPatch(`app_users/${u.dbKey}`, { sessionsRevokedBefore: now }).catch(() => { /* ignore */ }),
+          ...matchingSessions.flatMap((s) => [
+            revokeSessionRecord(s.id, now + SESSION_TTL_MS, u.id),
+            fbPatch(`admin_logins/${s.id}`, {
+              status: 'signed_out',
+              lastActiveTime: now,
+              currentAction: 'Signed out by Admin',
+            }).catch(() => { /* ignore */ }),
+          ]),
+        ];
+      })
+    );
+    res.json({ success: true, signedOutUsers: targetUsers.length, revokedSessions });
+  });
+
+  app.delete('/api/admin/users/sessions-by-status', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const statusFilter = String(req.query.status || '').trim().toLowerCase();
+    if (statusFilter !== 'online' && statusFilter !== 'idle' && statusFilter !== 'signed_out') {
+      res.status(400).json({ success: false, error: 'Status must be "online", "idle", or "signed_out".' });
+      return;
+    }
+    const [usersObj, sessionsObj] = await Promise.all([
+      fbGet<Record<string, StoredAppUser>>('app_users'),
+      fbGet<Record<string, AdminSessionActivity>>('admin_logins'),
+    ]);
+    const now = Date.now();
+    const sessionsList = Object.values(sessionsObj || {});
+    const targetUsers = listStoredUsers(usersObj).filter((u) => {
+      const isBuiltInAdmin = u.role === 'admin' || u.username.toLowerCase() === 'admin';
+      if (isBuiltInAdmin || u.id === auth.uid) return false;
+      if (u.status && u.status !== 'active') return false;
+      return getUserLivePresence(u, sessionsList, now) === statusFilter;
+    });
+
+    let clearedSessions = 0;
+    await Promise.all(
+      targetUsers.flatMap((u) => {
+        const matchingSessions = sessionsList.filter(
+          (s) =>
+            s &&
+            isValidRouteId(s.id) &&
+            s.id !== auth.sid &&
+            doesSessionBelongToUser(s, u)
+        );
+        clearedSessions += matchingSessions.length;
+        const tasks: Promise<unknown>[] = [];
+        if (statusFilter === 'online' || statusFilter === 'idle') {
+          tasks.push(fbPatch(`app_users/${u.dbKey}`, { sessionsRevokedBefore: now }).catch(() => { /* ignore */ }));
+        }
+        for (const s of matchingSessions) {
+          tasks.push(revokeSessionRecord(s.id, now + SESSION_TTL_MS, u.id));
+          tasks.push(fbDelete(`admin_logins/${s.id}`).catch(() => { /* ignore */ }));
+        }
+        return tasks;
+      })
+    );
+    res.json({ success: true, clearedUsers: targetUsers.length, clearedSessions });
+  });
+
+  app.delete('/api/admin/users/by-status', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const statusFilter = String(req.query.status || '').trim().toLowerCase();
+    if (statusFilter !== 'pending' && statusFilter !== 'approved_pending_pin') {
+      res.status(400).json({ success: false, error: 'Status must be "pending" or "approved_pending_pin".' });
+      return;
+    }
+    const [usersObj, sessionsObj, notifsObj] = await Promise.all([
+      fbGet<Record<string, StoredAppUser>>('app_users'),
+      fbGet<Record<string, AdminSessionActivity>>('admin_logins'),
+      fbGet<Record<string, AdminNotification>>('admin_notifications').catch(() => null),
+    ]);
+    const now = Date.now();
+    const sessionsList = Object.values(sessionsObj || {});
+    const targetUsers = listStoredUsers(usersObj).filter((u) => {
+      const isBuiltInAdmin = u.role === 'admin' || u.username.toLowerCase() === 'admin';
+      if (isBuiltInAdmin || u.id === auth.uid) return false;
+      return u.status === statusFilter;
+    });
+    const deletedIds = new Set(targetUsers.map((u) => u.id));
+
+    await Promise.all(
+      targetUsers.flatMap((u) => {
+        const matchingSessions = sessionsList.filter(
+          (s) => s && isValidRouteId(s.id) && s.id !== auth.sid && doesSessionBelongToUser(s, u)
+        );
+        return [
+          fbDelete(`app_users/${u.dbKey}`),
+          ...matchingSessions.flatMap((s) => [
+            revokeSessionRecord(s.id, now + SESSION_TTL_MS, u.id),
+            fbDelete(`admin_logins/${s.id}`).catch(() => { /* ignore */ }),
+          ]),
+        ];
+      })
+    );
+
+    if (notifsObj && typeof notifsObj === 'object' && deletedIds.size > 0) {
+      await Promise.all(
+        Object.values(notifsObj)
+          .filter((n) => n && !n.read && n.type === 'user_signup' && n.userId && deletedIds.has(n.userId) && isValidRouteId(n.id))
+          .map((n) => fbPatch(`admin_notifications/${n.id}`, { read: true }).catch(() => { /* ignore */ }))
+      );
+    }
+
+    res.json({ success: true, deletedCount: targetUsers.length });
   });
 
   app.post('/api/admin/users/:id/activate', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
@@ -5854,6 +6224,7 @@ export function createApiApp(): express.Express {
     const shouldActivate = activateAccount || !target.status;
     await fbPatch(`app_users/${target.dbKey}`, {
       id: target.id,
+      ownerId: target.ownerId || target.id,
       passwordHash: hashPassword(newPassword),
       password: null,
       pinFailedAttempts: null,
@@ -5874,12 +6245,12 @@ export function createApiApp(): express.Express {
     });
     const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
     const matchingSessions = Object.values(sessionsObj).filter(
-      (s) => s && isValidRouteId(s.id) && s.adminName?.toLowerCase() === target.username.toLowerCase() && s.status !== 'signed_out'
+      (s) => s && isValidRouteId(s.id) && doesSessionBelongToUser(s, target) && s.status !== 'signed_out'
     );
     if (matchingSessions.length > 0) {
       await Promise.all(
         matchingSessions.flatMap((s) => [
-          revokeSessionRecord(s.id, now + SESSION_TTL_MS),
+          revokeSessionRecord(s.id, now + SESSION_TTL_MS, target.id),
           fbPatch(`admin_logins/${s.id}`, {
             status: 'signed_out',
             lastActiveTime: now,
@@ -5910,11 +6281,11 @@ export function createApiApp(): express.Express {
     await fbDelete(`app_users/${target.dbKey}`);
     const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
     const matching = Object.values(sessionsObj).filter(
-      (s) => s && isValidRouteId(s.id) && s.adminName?.toLowerCase() === target.username.toLowerCase() && s.status === 'active'
+      (s) => s && isValidRouteId(s.id) && doesSessionBelongToUser(s, target) && s.status === 'active'
     );
     await Promise.all(
       matching.flatMap((s) => [
-        revokeSessionRecord(s.id, now + SESSION_TTL_MS),
+        revokeSessionRecord(s.id, now + SESSION_TTL_MS, target.id),
         fbPatch(`admin_logins/${s.id}`, {
           status: 'signed_out',
           lastActiveTime: now,
@@ -5977,37 +6348,180 @@ export function createApiApp(): express.Express {
     res.json({ sent: emailSent, provider, email: userRecord.email, pin: emailSent ? undefined : pin });
   });
 
+  app.post('/api/admin/users/:id/sign-out', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const userId = String(req.params.id || '').trim();
+    if (!isValidRouteId(userId)) {
+      res.status(400).json({ success: false, error: 'Invalid user ID.' });
+      return;
+    }
+    const target = await findStoredUserById(userId);
+    if (!target || !target.id) {
+      res.status(404).json({ success: false, error: 'User not found.' });
+      return;
+    }
+    if (target.role === 'admin' || target.username.toLowerCase() === 'admin' || target.id === auth.uid) {
+      res.status(400).json({ success: false, error: 'Cannot sign out protected admin or your own account here.' });
+      return;
+    }
+    const now = Date.now();
+    await fbPatch(`app_users/${target.dbKey}`, { sessionsRevokedBefore: now });
+    const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
+    const matching = Object.values(sessionsObj).filter(
+      (s) =>
+        s &&
+        isValidRouteId(s.id) &&
+        s.id !== auth.sid &&
+        doesSessionBelongToUser(s, target) &&
+        s.status !== 'signed_out'
+    );
+    await Promise.all(
+      matching.flatMap((s) => [
+        revokeSessionRecord(s.id, now + SESSION_TTL_MS, target.id),
+        fbPatch(`admin_logins/${s.id}`, {
+          status: 'signed_out',
+          lastActiveTime: now,
+          currentAction: 'Signed out by Admin',
+        }).catch(() => { /* ignore */ }),
+      ])
+    );
+    res.json({ success: true, revokedSessions: matching.length });
+  });
+
+  app.delete('/api/admin/users/:id/sessions', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const userId = String(req.params.id || '').trim();
+    if (!isValidRouteId(userId)) {
+      res.status(400).json({ success: false, error: 'Invalid user ID.' });
+      return;
+    }
+    const target = await findStoredUserById(userId);
+    if (!target || !target.id) {
+      res.status(404).json({ success: false, error: 'User not found.' });
+      return;
+    }
+    if (target.role === 'admin' || target.username.toLowerCase() === 'admin' || target.id === auth.uid) {
+      res.status(400).json({ success: false, error: 'Cannot clear status for protected admin or your own account.' });
+      return;
+    }
+    const now = Date.now();
+    await fbPatch(`app_users/${target.dbKey}`, { sessionsRevokedBefore: now });
+    const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
+    const matching = Object.values(sessionsObj).filter(
+      (s) =>
+        s &&
+        isValidRouteId(s.id) &&
+        s.id !== auth.sid &&
+        doesSessionBelongToUser(s, target)
+    );
+    await Promise.all(
+      matching.flatMap((s) => [
+        revokeSessionRecord(s.id, now + SESSION_TTL_MS, target.id),
+        fbDelete(`admin_logins/${s.id}`).catch(() => { /* ignore */ }),
+      ])
+    );
+    res.json({ success: true, clearedSessions: matching.length });
+  });
+
+  app.post('/api/admin/sessions/revoke-by-status', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const targetStatus = String(req.body?.status || '').trim().toLowerCase();
+    if (targetStatus !== 'online' && targetStatus !== 'idle') {
+      res.status(400).json({ success: false, error: 'Status must be "online" or "idle".' });
+      return;
+    }
+    const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
+    const now = Date.now();
+    const onlineThresholdMs = 90 * 1000;
+    const toRevoke = Object.values(sessionsObj).filter((s) => {
+      if (!s || !isValidRouteId(s.id) || s.id === auth.sid || s.status !== 'active') return false;
+      const lastSeen = s.lastActiveTime || s.loginTime || 0;
+      const isOnline = now - lastSeen <= onlineThresholdMs;
+      return targetStatus === 'online' ? isOnline : !isOnline;
+    });
+    await Promise.all(
+      toRevoke.flatMap((s) => [
+        revokeSessionRecord(s.id, now + SESSION_TTL_MS, s.ownerId || auth.uid),
+        fbPatch(`admin_logins/${s.id}`, {
+          status: 'signed_out',
+          lastActiveTime: now,
+          currentAction: 'Signed out by Admin',
+        }).catch(() => { /* ignore */ }),
+      ])
+    );
+    res.json({ success: true, revokedCount: toRevoke.length });
+  });
+
   app.post('/api/admin/sessions/:id/revoke', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
     const sessionId = String(req.params.id || '').trim();
     if (!isValidRouteId(sessionId)) {
       res.status(400).json({ success: false, error: 'Invalid session ID.' });
       return;
     }
+    if (auth.sid && sessionId === auth.sid) {
+      res.status(400).json({ success: false, error: 'Cannot sign out your own current session from Live Activity.' });
+      return;
+    }
+    const existingSession = await fbGet<AdminSessionActivity>(`admin_logins/${sessionId}`).catch(() => null);
     const now = Date.now();
     await Promise.all([
-      revokeSessionRecord(sessionId, now + SESSION_TTL_MS),
+      revokeSessionRecord(sessionId, now + SESSION_TTL_MS, existingSession?.ownerId || auth.uid),
       fbPatch(`admin_logins/${sessionId}`, {
         status: 'signed_out',
         lastActiveTime: now,
-        currentAction: 'Revoked by Admin',
+        currentAction: 'Signed out by Admin',
       }),
     ]);
     res.json({ success: true });
   });
 
-  app.delete('/api/admin/sessions/inactive', requireAuth, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/admin/sessions/inactive', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const statusFilter = String(req.query.status || 'inactive').trim().toLowerCase();
+    if (!['inactive', 'online', 'idle', 'signed_out'].includes(statusFilter)) {
+      res.status(400).json({ success: false, error: 'Invalid session status filter.' });
+      return;
+    }
     const sessionsObj = (await fbGet<Record<string, AdminSessionActivity>>('admin_logins')) || {};
     const now = Date.now();
+    const onlineThresholdMs = 90 * 1000;
     const staleThreshold = now - 2 * 60 * 1000;
-    const toRemove = Object.values(sessionsObj).filter(
-      (s) => s && isValidRouteId(s.id) && (s.status === 'signed_out' || (s.lastActiveTime || 0) < staleThreshold)
-    );
+    const toRemove = Object.values(sessionsObj).filter((s) => {
+      if (!s || !isValidRouteId(s.id)) return false;
+      if (s.id === auth.sid) return false;
+      const lastSeen = s.lastActiveTime || s.loginTime || 0;
+      const isOnline = s.status === 'active' && now - lastSeen <= onlineThresholdMs;
+      const isIdle = s.status === 'active' && !isOnline;
+      if (statusFilter === 'online') return isOnline;
+      if (statusFilter === 'idle') return isIdle;
+      if (statusFilter === 'signed_out') return s.status === 'signed_out';
+      return s.status === 'signed_out' || (s.lastActiveTime || 0) < staleThreshold;
+    });
     await Promise.all(
       toRemove.map(async (s) => {
-        await revokeSessionRecord(s.id, now + SESSION_TTL_MS);
+        await revokeSessionRecord(s.id, now + SESSION_TTL_MS, s.ownerId || auth.uid);
         await fbDelete(`admin_logins/${s.id}`);
       })
     );
+    res.json({ success: true, clearedCount: toRemove.length });
+  });
+
+  app.delete('/api/admin/sessions/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const auth = req.auth!;
+    const sessionId = String(req.params.id || '').trim();
+    if (!isValidRouteId(sessionId)) {
+      res.status(400).json({ success: false, error: 'Invalid session ID.' });
+      return;
+    }
+    if (auth.sid && sessionId === auth.sid) {
+      res.status(400).json({ success: false, error: 'Cannot clear your own current active session.' });
+      return;
+    }
+    const existingSession = await fbGet<AdminSessionActivity>(`admin_logins/${sessionId}`).catch(() => null);
+    const now = Date.now();
+    await revokeSessionRecord(sessionId, now + SESSION_TTL_MS, existingSession?.ownerId || auth.uid);
+    await fbDelete(`admin_logins/${sessionId}`);
     res.json({ success: true });
   });
 
@@ -6099,6 +6613,7 @@ export function createApiApp(): express.Express {
 
       const inquiry: SupportInquiry = {
         id: inquiryId,
+        ownerId: senderUserId || 'admin',
         referenceCode,
         senderName,
         senderContact,

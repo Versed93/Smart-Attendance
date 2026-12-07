@@ -148,7 +148,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
     Boolean((isDemoMode || bypassRestrictions) && initialIsOfflineScan)
   );
   const [history, setHistory] = useState<ScanHistory[]>(() => {
-    if (isDemoMode) return [];
+    if (isDemoMode || bypassRestrictions) return [];
     try {
       const saved = localStorage.getItem(STUDENT_HISTORY_KEY);
       const parsed = saved ? JSON.parse(saved) : [];
@@ -684,11 +684,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
     }
     
     const addHistory = (entry: Omit<ScanHistory, 'id'>) => {
+      if (isDemoMode || bypassRestrictions) return;
       const newHistory = [{ ...entry, id: Date.now().toString() }, ...history];
       setHistory(newHistory);
-      if (!isDemoMode) {
-        localStorage.setItem(STUDENT_HISTORY_KEY, JSON.stringify(newHistory));
-      }
+      localStorage.setItem(STUDENT_HISTORY_KEY, JSON.stringify(newHistory));
     };
 
     if (isOfflineScan) {
@@ -1097,7 +1096,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
   const handleDeleteHistory = (id: string) => {
     const newHistory = history.filter(h => h.id !== id);
     setHistory(newHistory);
-    if (!isDemoMode) {
+    if (!isDemoMode && !bypassRestrictions) {
       localStorage.setItem(STUDENT_HISTORY_KEY, JSON.stringify(newHistory));
     }
   };

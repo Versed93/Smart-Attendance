@@ -1,7 +1,7 @@
 # Security Summary
 
-**Reviewed Files**: 9 (`serverApp.ts`, `App.tsx`, `components/StudentView.tsx`, `components/TeacherView.tsx`, `components/CloudIntegrationSettings.tsx`, `components/ClassroomDisplay.tsx`, `components/LoginView.tsx`, `utils/classroomWindow.ts`, `.env.example`)
-**Issues Resolved**: 13
+**Reviewed Files**: 10 (`serverApp.ts`, `App.tsx`, `types.ts`, `components/StudentView.tsx`, `components/TeacherView.tsx`, `components/CloudIntegrationSettings.tsx`, `components/ClassroomDisplay.tsx`, `components/LoginView.tsx`, `utils/classroomWindow.ts`, `.env.example`)
+**Issues Resolved**: 18
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
@@ -12,6 +12,10 @@
 | Client-Side Secret Storage & Browser Exposure | `App.tsx`, `components/CloudIntegrationSettings.tsx`, `utils/classroomWindow.ts`, `components/ClassroomDisplay.tsx` | 27, 274, 42, 227 | Bearer auth tokens, student rosters, admin emails, script URLs, Airtable Personal Access Tokens, and live QR tokens/PINs were written to `localStorage`. | High | Fixed | Moved auth tokens exclusively to in-memory React state, purged legacy `localStorage` keys on load, moved Airtable token storage and syncing strictly to the backend, and stripped `qrToken`/`classroomPin` from classroom `localStorage` sync. |
 | Missing Server-Side Session Revocation | `serverApp.ts` | 507, 1850 | Signed session tokens stayed accepted until expiration even after sign-out, admin session revocation, user deletion, or password resets. | High | Fixed | Added persistent revocation records in `revoked_sessions/{sid}` and per-user `sessionsRevokedBefore` timestamps verified inside `verifyBearerSession` across all protected, roster, and kiosk endpoints. |
 | Apps Script Fail-Open Auth & HTML Injection | `components/CloudIntegrationSettings.tsx` | 103, 197, 285 | Generated Google Apps Script returned `true` when `SCRIPT_SECRET` was unset and concatenated unescaped usernames into `htmlBody` emails. | High | Fixed | Updated `isAuthorizedRequest_` to fail closed with constant-length comparison when `SCRIPT_SECRET` is unset, added `escapeGasHtml_` for email templates, and moved secret checks after JSON parsing. |
+| Cross-Course QR Grant `courseId` Spoofing | `serverApp.ts` | 3210, 3254, 3531 | General Session QR grants with an empty `courseId` fell back to client-supplied `req.body.courseId` in `/api/student/lookup-id` and `/api/student/checkin`, allowing a student to probe or submit into another lecturer's subject. | High | Fixed | Bound `courseName`, `courseId`, and `week` strictly to the signed QR grant payload without falling back to request body values, and pinned `/api/qr/token` `courseId` to `access.course?.id || ''`. |
+| Shared Subject Name Roster & History Bleed | `serverApp.ts` | 2080, 3108, 3736 | When two lecturers created subjects with the same name, name-only roster lookups and legacy `courseId`-less history reads/deletes could resolve or affect the other lecturer's course or sheet tab. | High | Fixed | Resolved authenticated roster/lookup requests through `access.course.id`, skipped shared sheet-tab lookups when another course owns the name without a sheet mapping, and excluded shared-name records missing `courseId` from lecturer history reads/deletes. |
+| Bulk & Remove `courseId` Record Injection | `serverApp.ts`, `serverApp.ts` | 5034, 4212 | Bulk attendance updates and student removals validated only `rec.courseName` without `rec.courseId` and persisted raw record objects, while course creation/update accepted un-normalized student entries. | High | Fixed | Enforced per-record `resolveCourseAccess` checks including `courseId`, bound persisted records to the authorized course ID with normalized fields, and normalized `students` arrays in `POST /api/courses` and `PUT /api/courses/:id`. |
+| Student ↔ Lecturer Bounce-Back & Kiosk Storage Trace | `App.tsx`, `components/StudentView.tsx` | 109, 303, 150 | Initial QR URL parameters remained in memory when switching from Student to Lecturer/Kiosk Mode, logout left classroom/scan-date keys behind, and Kiosk Mode wrote student history entries to `localStorage`. | Medium | Fixed | Cleared scanned initial QR params via `clearInitialQrParams` on sign-in, Kiosk entry, Lecturer switch, and logout; purged classroom and scan-date storage plus broadcast close events on logout; and disabled `localStorage` student history reads/writes in Kiosk Mode. |
 | Unauthenticated Roster Data Exposure | `serverApp.ts`, `App.tsx` | 2875, 1370 | Any student check-in grant could download the full class roster (student IDs and full names) from `/api/student/roster` before submitting attendance. | Medium | Fixed | Restricted `/api/student/roster` strictly to authenticated lecturer/admin Bearer sessions (`requireAuth`) and removed client-side roster pre-fetching from non-kiosk student views. |
 | Firebase Path Traversal via Unchecked Route IDs | `serverApp.ts` | 105, 176, 3676 | Route parameters and query identifiers were interpolated directly into Firebase REST URLs without validating path characters. | Medium | Fixed | Added `isValidRouteId` and `assertSafeFirebasePath` inside `buildDbUrl` and validated `:id` parameters across user, course, session, and notification routes. |
 | Missing Auth Rate Limits & Device Binding / PIN Brute-Force | `serverApp.ts` | 2036, 3031, 3233 | Login, signup, password-reset, and QR endpoints lacked rate limits; omitted `deviceNonce` bypassed device binding; unlimited PIN guesses were allowed per QR grant. | Medium | Fixed | Added sliding-window `authLimiter` and `qrLimiter` middleware, required `deviceNonce` (`QR_DEVICE_REQUIRED`) on `/api/qr/verify` and matching device hashes on check-in, and burned grant nonces after 5 invalid Classroom PIN attempts. |
@@ -19,13 +23,15 @@
 | Weak Admin Password Reset & Plaintext PINs | `serverApp.ts`, `components/TeacherView.tsx` | 102, 4371, 5421 | Admin password resets allowed 4-character passwords, and activation PINs were persisted in plaintext inside user records. | Medium | Fixed | Enforced full password complexity checks on both frontend reset modal and `/api/admin/users/:id/reset-password`, hashed activation PINs with `hashActivationPin`, and scrubbed sensitive hashes via `sanitizeUser`. |
 | CSV Spreadsheet Formula Injection | `components/TeacherView.tsx` | 1129 | Exported CSV cells wrote raw student names, IDs, course titles, and reasons without neutralizing formula prefixes. | Low | Fixed | Added `escapeCsvCell` to prefix leading `=`, `+`, `-`, `@`, tab, or carriage-return characters with `'` across Matrix, History, and Live CSV exports. |
 | Untrusted `publicAppUrl` & Missing Security Headers | `serverApp.ts` | 955, 2021, 5282 | Email links accepted client-supplied `publicAppUrl` values, and API responses lacked baseline security headers. | Low | Fixed | Pinned `sanitizePublicAppUrl` to server-configured `PUBLIC_APP_URL` or request host headers (ignoring body overrides) and added `X-Content-Type-Options`, `Referrer-Policy`, and `Permissions-Policy` headers. |
+| Backend-Only Keys/URLs, Row-Level `ownerId`, & Per-User Scoping | `serverApp.ts`, `types.ts`, `App.tsx`, `components/CloudIntegrationSettings.tsx` | 44, 307, 462, 3723, 3865 | `serverApp.ts` still checked `VITE_FIREBASE_DATABASE_*` fallback env vars and a hardcoded fallback Apps Script URL, returned the backend database URL inside `/api/dashboard/sync`, omitted `ownerId` on several database collections (`app_users`, `admin_logins`, attendance rows, nonces, revoked sessions, notifications, inquiries, preferences, pins), and exposed other lecturers' sheet-tab usernames in conflict metadata. | High | Fixed | Removed `VITE_*` and hardcoded script URL fallbacks, suppressed raw `databaseUrl` from `/api/dashboard/sync` in favor of a `firebaseConfigured` display flag, stamped `ownerId` onto every row written across all Firebase collections, verified session ownership inside `verifySessionTokenWithRecord`, and filtered `dashboard/sync`, `attendance/live`, `queue`, `history`, `sheet-tabs`, and `check-tab-ownership` strictly by logged-in identity and course access. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
 | Environment Secrets & Keys | `.env.example`, `serverApp.ts` | Sensitive credentials (`FIREBASE_DATABASE_SECRET`, `AUTH_SECRET`, `AIRTABLE_TOKEN`, `APPS_SCRIPT_SECRET`) are loaded server-side from environment variables and never leaked in public config endpoints. |
-| Course & Session Isolation | `serverApp.ts` | Every lecturer course read/write checks ownership or shared co-lecturer membership via `resolveCourseAccess` before returning or modifying rosters and attendance logs. |
-| QR Replay & Screenshot/Share Defense | `serverApp.ts`, `components/StudentView.tsx` | Short-lived 10-second signed QR tokens exchange for single-use device-bound check-in grants backed by `used_qr_nonces` persistence and client photo/share lockouts. |
+| Course & Session Isolation | `serverApp.ts` | Every lecturer course read/write checks ownership or shared co-lecturer membership via `resolveCourseAccess` (including per-record `courseId`) before returning or modifying rosters, attendance logs, or history. |
+| Bounce-Back & Kiosk State Hygiene | `App.tsx`, `components/StudentView.tsx` | Switching between Student, Kiosk, and Lecturer views scrubs initial QR parameters from state and the address bar, skips student `localStorage` history in Kiosk Mode, and clears session/classroom storage on logout. |
+| QR Replay & Screenshot/Share Defense | `serverApp.ts`, `components/StudentView.tsx` | Short-lived 15-second signed QR tokens (with 60-second grace) exchange for single-use 10-minute device-bound check-in grants backed by `used_qr_nonces` persistence and client photo/share lockouts. |
 
 ---
 
@@ -172,3 +178,100 @@ Added `escapeCsvCell` in `handleExportCSV` (`components/TeacherView.tsx:1131-113
 
 #### Conclusion
 **Fix Verified** - Exported CSV files neutralize spreadsheet formula prefixes across every column and tab.
+
+---
+
+### Cross-Course QR Grant `courseId` Spoofing
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Token Claim Override / Cross-Subject Probing |
+| Impact | High |
+| Affected File | `serverApp.ts:3227, 3531` |
+| Test Scenario | Verifying a signed `General Session` QR token (whose grant has `courseId: ""`) and sending `{ courseId: "<other_lecturer_course_id>", courseName: "DATA STRUCTURES", studentId: "DS202" }` to `POST /api/student/lookup-id` and `POST /api/student/checkin`. |
+
+#### How It Was Fixed
+Removed client body fallbacks when reading `courseName`, `courseId`, and `week` from `verifiedGrant` so a General Session grant stays strictly bound to `General Session` and cannot probe or write into another lecturer's subject by ID.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Request reaches `POST /api/student/lookup-id` (`serverApp.ts:3132`) or `POST /api/student/checkin` (`serverApp.ts:3452`) with a valid `General Session` `checkinToken`. | Server verifies grant signature and device binding. |
+| 2 | Handler sets `lookupCourseId = verifiedGrant.courseId \|\| ''` (`serverApp.ts:3228`) and `courseId = verifiedGrant.courseId \|\| ''` (`serverApp.ts:3552`). | Client-supplied `req.body.courseId` is discarded completely. |
+| 3 | Roster lookup and check-in execute only against `General Session` (`DS202` is not registered there). | **Handled Safely** — Lookup returns `{ found: false }` and check-in returns HTTP `403`. |
+
+#### Conclusion
+**Fix Verified** - Students cannot repurpose a General Session QR grant to enumerate or check into private lecturer subjects.
+
+---
+
+### Shared Subject Name Roster, History & Bulk `courseId` Isolation
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Cross-Tenant Data Exposure & Modification |
+| Impact | High |
+| Affected File | `serverApp.ts:2080, 3108, 3736, 5034` |
+| Test Scenario | Two lecturers create separate subjects named `"DATA STRUCTURES"`; Lecturer A requests `/api/student/roster?course=DATA%20STRUCTURES`, queries `/api/dashboard/sync` when legacy `courseId`-less history exists, or sends `POST /api/attendance/bulk` containing Lecturer B's `courseId` inside `records[0].courseId`. |
+
+#### How It Was Fixed
+Pinned authenticated roster/lookup calls to `access.course.id`, bypassed shared sheet-tab lookups when another course owns the same name, excluded ambiguous `courseId`-less history records from lecturer sync and delete routes, and enforced per-record `resolveCourseAccess` (including `rec.courseId`) on bulk/remove mutations.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Lecturer A requests `/api/student/roster?course=DATA%20STRUCTURES` (`serverApp.ts:3108`). | `resolveCourseAccess` resolves Lecturer A's own `access.course.id` and passes it into `resolveRosterForCourse` (`serverApp.ts:2080`), returning only Lecturer A's roster. |
+| 2 | Lecturer A calls `/api/dashboard/sync` (`serverApp.ts:3736`) or `/api/history/item` (`serverApp.ts:5371`). | `otherCourseNames` marks `"DATA STRUCTURES"` as shared across owners, blocking legacy `courseId`-less read/delete access (HTTP `403` on delete). |
+| 3 | Lecturer A sends `records[0].courseId = courseTwoId` to `POST /api/attendance/bulk` (`serverApp.ts:5034`). | Per-record loop checks `resolveCourseAccess({ courseId: r.courseId, ... })` (`serverApp.ts:5070`) and rejects immediately with HTTP `403`. |
+
+#### Conclusion
+**Fix Verified** - Sharing a subject name never leaks rosters, syncs shared-name history across accounts, or allows cross-course bulk/remove writes.
+
+---
+
+### Student ↔ Lecturer Bounce-Back & Kiosk Storage Hygiene
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Stale URL Session Bleed & Kiosk Local Storage Exposure |
+| Impact | Medium |
+| Affected File | `App.tsx:109, 303, 2292`, `components/StudentView.tsx:150, 686` |
+| Test Scenario | Opening a scanned QR URL (`?t=...&sig=...&lat=...`), switching to Teacher Login and signing in, then launching Kiosk Mode (`handleEnterKiosk`) and checking students in on a shared classroom tablet. |
+
+#### How It Was Fixed
+Converted initial QR URL parameters into clearable state scrubbed via `clearInitialQrParams()` on sign-in, Kiosk entry, Lecturer return, and logout; cleaned classroom and scan-date storage keys on logout; and disabled `localStorage` student scan history reads/writes when Kiosk Mode (`bypassRestrictions`) is active.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | User transitions from QR URL view to Teacher Login, signs in, or clicks Kiosk Mode (`App.tsx:2292, 2931`). | `clearInitialQrParams()` resets `token`, `qrSigParam`, and geo constraints in React state and strips query parameters from the address bar. |
+| 2 | Lecturer logs out (`App.tsx:303`). | `clearClientSession` clears auth memory, purges classroom/scan-date storage keys, and broadcasts `CLASSROOM_WINDOW_CLOSED`. |
+| 3 | Student checks in via Kiosk Mode (`components/StudentView.tsx:150, 686`). | `bypassRestrictions` is `true`, so `history` initializes empty and `addHistory` returns without persisting student scan logs in browser `localStorage`. |
+
+#### Conclusion
+**Fix Verified** - Bounce-back navigation, logout, and Kiosk tablet sessions leave zero stale QR parameters or student history traces on the browser.
+
+---
+
+### Backend-Only Database/Keys, Row-Level `ownerId`, & Strict Per-User Response Scoping
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Cross-Tenant Identity Scoping & Missing Row Ownership |
+| Impact | High |
+| Affected File | `serverApp.ts:44, 3723, 3865, 5015` |
+| Test Scenario | Syncing dashboards, listing sheet tabs, reading live attendance/queue records, and replaying sessions with mismatched `ownerId` values or client-exposed `VITE_FIREBASE_*` environment variables. |
+
+#### How It Was Fixed
+Removed all `VITE_FIREBASE_*` fallback reads and hardcoded script URLs from `serverApp.ts`, stopped sending the backend `databaseUrl` in `/api/dashboard/sync` (using `firebaseConfigured` for admin display only), added `ownerId` to every written database record across all collections, enforced `sessionRecord.ownerId === payload.uid` during token verification, and filtered `dashboard/sync`, `sheet-tabs`, `check-tab-ownership`, `attendance/live`, and `queue` strictly by the signed-in caller.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Backend boots or answers `GET /api/dashboard/sync` (`serverApp.ts:44-66, 3865`). | Reads only backend env vars (`FIREBASE_DATABASE_URL`, `FIREBASE_DATABASE_SECRET`), returns `databaseUrl: ""`, and gives admins `firebaseConfigured: true` for UI display only. |
+| 2 | Users log in, issue QR tokens, check in students, save preferences, submit support inquiries, or revoke sessions (`serverApp.ts:2371, 3319, 3723, 4112, 6537`). | Every database row (`app_users`, `admin_logins`, `courses`, `live_sessions`, `pending`, `attendance_history`, `user_preferences`, `user_notifications`, `admin_notifications`, `support_inquiries`, `classroom_pins`, `used_qr_nonces`, `revoked_sessions`, `app_config`) is stored with an explicit `ownerId`. |
+| 3 | Lecturer B calls `dashboard/sync`, `sheet-tabs`, `check-tab-ownership`, `attendance/live`, or `queue` when records owned by Lecturer A are present (`serverApp.ts:3802, 4050, 4402, 5015, 5581`), or sends a session whose `admin_logins/{sid}.ownerId` differs (`serverApp.ts:1971`). | Foreign rows and other lecturers' tab names/identities are filtered out before responding, and mismatched session ownership returns HTTP `401`. |
+
+#### Conclusion
+**Fix Verified** - Rules and secrets remain strictly on the backend, the frontend acts purely as a display layer, every database row carries an explicit `ownerId`, and every API endpoint returns only data owned by or explicitly shared with the authenticated user.
+
