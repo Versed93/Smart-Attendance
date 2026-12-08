@@ -57,12 +57,14 @@ import {
   prefetchGrantedScreenDetails,
   publishClassroomSyncState,
   requestAdaptiveFullscreen,
+  toPublicAppBaseUrl,
   type ClassroomSyncPayload,
   type ExtendedScreenInfo,
   type ScreenDetailsLike,
 } from '../utils/classroomWindow';
 import { classifyAttendanceStyle } from '../utils/attendanceReasonStyle';
 import { validateSignupPassword } from '../utils/passwordPolicy';
+import { formatDateDDMMYYYY, formatDateTimeDDMMYYYY } from '../utils/dateFormat';
 
 interface TeacherViewProps {
   attendanceList: Student[];
@@ -302,8 +304,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onIssueQrToken,
 }) => {
   const isAdmin = currentUserRole === 'admin' || currentAdminName?.toLowerCase() === 'admin';
-  const [baseUrl] = useState<string>(() => window.location.origin + window.location.pathname);
+  const [baseUrl] = useState<string>(() =>
+    toPublicAppBaseUrl(window.location.origin + window.location.pathname)
+  );
   const [qrData, setQrData] = useState<string>('');
+  const [qrImageUrl, setQrImageUrl] = useState<string>('');
   const courseName = propCourseName ?? '';
   const setCourseName = (valOrUpdater: string | ((prev: string) => string)) => {
     const next = typeof valOrUpdater === 'function' ? valOrUpdater(courseName) : valOrUpdater;
@@ -494,7 +499,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const addCourseFileInputRef = useRef<HTMLInputElement>(null);
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastConfigRef = useRef('');
   const extendedWindowRef = useRef<Window | null>(null);
   const screenDetailsRef = useRef<ScreenDetailsLike | null>(null);
@@ -959,7 +963,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       : undefined;
     const configString = `${courseName}-${selectedWeek}-${isOfflineMode}-${isGeoEnabled}-${teacherLocation?.lat}-${teacherLocation?.lng}-${pinRequired}`;
     if (configString !== lastConfigRef.current) {
-      setIsQrLoading(true);
+      if (!qrImageUrl) {
+        setIsQrLoading(true);
+      }
       lastConfigRef.current = configString;
     }
 
@@ -996,19 +1002,33 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     sessionQrConfigKey,
     signedQrState,
     onIssueQrToken,
+    qrImageUrl,
   ]);
 
   useEffect(() => {
-    if (canvasRef.current && qrData) {
-      QRCode.toCanvas(canvasRef.current, qrData, { 
-          width: 320,
-          margin: qrMargin, 
-          errorCorrectionLevel: qrErrorCorrection.toLowerCase() as 'low' | 'medium' | 'quartile' | 'high',
-      }, (err) => {
-        if (err) console.error(err);
-        setIsQrLoading(false);
-      });
-    }
+    if (!qrData) return;
+    let cancelled = false;
+    void QRCode.toDataURL(
+      qrData,
+      {
+        width: 480,
+        margin: qrMargin,
+        errorCorrectionLevel: qrErrorCorrection.toLowerCase() as 'low' | 'medium' | 'quartile' | 'high',
+      },
+      (err, url) => {
+        if (err) {
+          console.error(err);
+        } else if (!cancelled && url) {
+          setQrImageUrl(url);
+        }
+        if (!cancelled) {
+          setIsQrLoading(false);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
   }, [qrData, qrErrorCorrection, qrMargin]);
 
   useEffect(() => {
@@ -1313,7 +1333,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             escapeCsvCell(s.name),
             escapeCsvCell(s.courseName || courseName || 'General Session'),
             escapeCsvCell(weekVal),
-            escapeCsvCell(ts.toLocaleDateString()),
+            escapeCsvCell(formatDateDDMMYYYY(ts)),
             escapeCsvCell(s.status),
             escapeCsvCell(s.absenceReason || ''),
             escapeCsvCell(ts.toLocaleTimeString()),
@@ -1335,10 +1355,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     }
     const headers = ['Student ID', 'Name', 'Course Name', 'Week', 'Date', 'Status', 'Reason', 'Time'];
     const rows = [headers.join(',')];
-    const todayStr = new Date().toLocaleDateString();
+    const todayStr = formatDateDDMMYYYY(new Date());
     filteredLiveRows.forEach((r) => {
       const statusLabel = r.status === 'UNSCANNED' ? 'NOT SCANNED' : r.status;
-      const dateStr = r.timestamp ? new Date(r.timestamp).toLocaleDateString() : todayStr;
+      const dateStr = r.timestamp ? formatDateDDMMYYYY(r.timestamp) : todayStr;
       const timeStr = r.timestamp ? new Date(r.timestamp).toLocaleTimeString() : '-';
       rows.push(
         [
@@ -2324,7 +2344,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                    {topNotif.message}
                  </p>
                  <p className={`text-[10px] font-bold mt-1 tabular-nums ${timeStyle}`}>
-                   {new Date(topNotif.createdAt).toLocaleString()}
+                   {formatDateTimeDDMMYYYY(topNotif.createdAt)}
                  </p>
                </div>
              </div>
@@ -2707,8 +2727,16 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 />
             </div>
             <div className="mb-4 max-w-[260px] sm:max-w-[320px] w-full aspect-square p-3 border-4 border-dashed border-gray-100 rounded-[2rem] sm:rounded-[2.5rem] relative flex items-center justify-center overflow-hidden">
-                {isQrLoading && <div className="absolute inset-0 flex items-center justify-center bg-white/80 z-10"><div className="animate-spin h-8 w-8 border-4 border-brand-primary border-t-transparent rounded-full"></div></div>}
-                <canvas ref={canvasRef} className="max-w-full max-h-full rounded-2xl" />
+                {(isQrLoading || !qrImageUrl) && <div className="absolute inset-0 flex items-center justify-center bg-white/80 z-10"><div className="animate-spin h-8 w-8 border-4 border-brand-primary border-t-transparent rounded-full"></div></div>}
+                {qrImageUrl && (
+                  <img
+                    src={qrImageUrl}
+                    alt="Attendance QR Code"
+                    draggable={false}
+                    className="w-full h-full object-contain rounded-2xl pointer-events-none select-none"
+                    style={{ imageRendering: 'pixelated' }}
+                  />
+                )}
                 <div className="absolute top-2 right-2 flex items-center gap-1.5 bg-green-500 text-white px-3 py-1 rounded-full text-[9px] font-bold animate-pulse tabular-nums">
                   <div className="w-1.5 h-1.5 bg-white rounded-full"></div>
                   LIVE · {signedQrState ? `${Math.max(0, Math.ceil((signedQrState.rotateAt - currentTime.getTime()) / 1000))}s` : '15s'}
@@ -3228,7 +3256,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                                   <span className="text-[10px] font-mono font-bold text-indigo-600 tabular-nums">{s.week}</span>
                                                 )}
                                                 <span className="text-[10px] font-bold text-gray-300 tabular-nums">
-                                                    {new Date(s.timestamp).toLocaleDateString()} {new Date(s.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}
+                                                    {formatDateDDMMYYYY(s.timestamp)} {new Date(s.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}
                                                 </span>
                                             </div>
                                         </div>
@@ -5088,7 +5116,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                         </div>
                         <p className="text-xs font-semibold text-gray-800 mt-1.5">{notif.message}</p>
                         <p className="text-[10px] font-bold text-gray-400 mt-1 tabular-nums">
-                          {new Date(notif.createdAt).toLocaleString()}
+                          {formatDateTimeDDMMYYYY(notif.createdAt)}
                         </p>
                       </div>
                       {!notif.read && (
@@ -5422,7 +5450,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                           {session.device || 'Unknown Device'}{session.currentAction ? ` • ${session.currentAction}` : ''}
                                         </p>
                                         <p className="text-[10px] font-bold text-gray-400 mt-0.5 tabular-nums">
-                                          Active: {lastSeenMs ? new Date(lastSeenMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'} • {session.date || '-'}
+                                          Active: {lastSeenMs ? new Date(lastSeenMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-'} • {formatDateDDMMYYYY(session.date)}
                                         </p>
                                       </div>
 
@@ -5729,11 +5757,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                         </p>
                                         <p className="text-[10px] font-bold text-gray-400 mt-0.5 tabular-nums">
                                           {latestSession?.lastActiveTime
-                                            ? `Session seen: ${new Date(latestSession.lastActiveTime).toLocaleString()}`
+                                            ? `Session seen: ${formatDateTimeDDMMYYYY(latestSession.lastActiveTime)}`
                                             : user.lastLoginAt
-                                              ? `Last login: ${new Date(user.lastLoginAt).toLocaleString()}`
+                                              ? `Last login: ${formatDateTimeDDMMYYYY(user.lastLoginAt)}`
                                               : user.createdAt
-                                                ? `Registered: ${new Date(user.createdAt).toLocaleString()}`
+                                                ? `Registered: ${formatDateTimeDDMMYYYY(user.createdAt)}`
                                                 : 'System Account'}
                                         </p>
                                       </div>
@@ -6037,7 +6065,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                   </span>
                                   <span className="text-gray-300" aria-hidden="true">·</span>
                                   <span className="text-gray-400 tabular-nums">
-                                    {new Date(notif.createdAt).toLocaleString()}
+                                    {formatDateTimeDDMMYYYY(notif.createdAt)}
                                   </span>
                                 </div>
                               </div>
@@ -6217,7 +6245,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                 {inq.senderContact ? ` · Contact: ${inq.senderContact}` : ''}
                                 {' · '}
                                 <span className="text-gray-400 tabular-nums">
-                                  {new Date(inq.createdAt).toLocaleString()}
+                                  {formatDateTimeDDMMYYYY(inq.createdAt)}
                                 </span>
                               </p>
                             </div>
@@ -6264,7 +6292,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                 <span>Admin Reply {inq.repliedBy ? `by ${inq.repliedBy}` : ''}</span>
                                 {inq.repliedAt && (
                                   <span className="tabular-nums opacity-75">
-                                    {new Date(inq.repliedAt).toLocaleString()}
+                                    {formatDateTimeDDMMYYYY(inq.repliedAt)}
                                   </span>
                                 )}
                               </div>

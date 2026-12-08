@@ -20,6 +20,7 @@ import type {
 import { PRE_REGISTERED_STUDENTS, type PreRegisteredStudent } from './studentList.ts';
 import { validateSignupPassword } from './utils/passwordPolicy.ts';
 import { detectSharedPlatformFromMetadata } from './utils/qrSecurity.ts';
+import { formatDateDDMMYYYY, formatDateTimeDDMMYYYY } from './utils/dateFormat.ts';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_NAME = 'sa_session';
@@ -1141,7 +1142,7 @@ function formatCloudPayload(r: Student, fallbackWeek = 'W1') {
     Week: targetWeek,
     Status: r.status,
     '[Course Name Here]': r.courseName || 'General Session',
-    '[Date Here 1]': new Date(r.timestamp).toLocaleDateString(),
+    '[Date Here 1]': formatDateDDMMYYYY(r.timestamp),
     '[Status Here]': r.status,
     [targetWeek]: r.status,
     Reason: r.absenceReason || '',
@@ -2852,7 +2853,7 @@ export function createApiApp(): express.Express {
 
       const pin = generateActivationPin();
       const resetExpiresAt = now + RESET_PIN_EXPIRY_MS;
-      const expiresAtText = new Date(resetExpiresAt).toLocaleString();
+      const expiresAtText = formatDateTimeDDMMYYYY(resetExpiresAt);
 
       await fbPatch(`app_users/${matched.dbKey}`, {
         resetPinHash: hashResetPin(matched.id, pin),
@@ -6167,7 +6168,7 @@ export function createApiApp(): express.Express {
         toEmail: userRecord.email,
         username: userRecord.username,
         pin,
-        expiresAtText: new Date(activationExpiresAt).toLocaleString(),
+        expiresAtText: formatDateTimeDDMMYYYY(activationExpiresAt),
         cfg,
       });
       emailSent = emailRes.emailSent;
@@ -6332,7 +6333,7 @@ export function createApiApp(): express.Express {
       toEmail: userRecord.email,
       username: userRecord.username,
       pin,
-      expiresAtText: new Date(activationExpiresAt).toLocaleString(),
+      expiresAtText: formatDateTimeDDMMYYYY(activationExpiresAt),
       cfg,
     });
     if (!emailSent) {

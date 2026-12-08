@@ -59,6 +59,14 @@ export function getClassroomStorageKey(): string {
   return isDemoClassroomMode() ? DEMO_CLASSROOM_STORAGE_KEY : CLASSROOM_STORAGE_KEY;
 }
 
+export function toPublicAppBaseUrl(rawBaseUrl?: string): string {
+  const fallback =
+    typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : '';
+  const base = (rawBaseUrl || fallback).trim();
+  if (!base) return '';
+  return base.replace(/^https:\/\/ais-dev-/i, 'https://ais-pre-');
+}
+
 export function buildAttendanceQrUrl(params: {
   baseUrl: string;
   selectedWeek: string;
@@ -71,6 +79,7 @@ export function buildAttendanceQrUrl(params: {
   qrTokenIat?: number;
   pinRequired?: boolean;
 }): string {
+  const publicBaseUrl = toPublicAppBaseUrl(params.baseUrl);
   const issuedAt = params.qrTokenIat || Date.now();
   let query = `t=${issuedAt}&w=${encodeURIComponent(params.selectedWeek || 'W1')}`;
   if (params.qrToken) {
@@ -91,7 +100,7 @@ export function buildAttendanceQrUrl(params: {
   if (params.isGeoEnabled && params.teacherLocation) {
     query += `&lat=${params.teacherLocation.lat.toFixed(6)}&lng=${params.teacherLocation.lng.toFixed(6)}&rad=150`;
   }
-  return `${params.baseUrl}?${query}`;
+  return `${publicBaseUrl}?${query}`;
 }
 
 export function buildStandaloneClassroomUrl(payload: ClassroomSyncPayload): string {

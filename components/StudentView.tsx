@@ -25,6 +25,7 @@ import {
   scrubQrUrlFromAddressBar,
   triggerQrSecurityBlock,
 } from '../utils/qrSecurity';
+import { formatDateTimeDDMMYYYY } from '../utils/dateFormat';
 
 const QR_REFRESH_INTERVAL = 15;
 
@@ -78,6 +79,7 @@ interface StudentViewProps {
   isDemoMode?: boolean;
   knownStudents: PreRegisteredStudent[];
   onSwitchToTeacher?: () => void;
+  onClearActiveScan?: () => void;
   onSessionScanned?: (session: { courseName?: string; courseId?: string; week?: string; checkinToken?: string }) => void;
   onSubmitSupportInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
 }
@@ -121,6 +123,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
   isDemoMode = false,
   knownStudents,
   onSwitchToTeacher,
+  onClearActiveScan,
   onSessionScanned,
   onSubmitSupportInquiry,
 }) => {
@@ -466,7 +469,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
           }
         }
 
-        if (!token) {
+        if (!token && !qrSig) {
             setStatus('landing');
             return;
         }
@@ -1249,7 +1252,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                 <div>
                   <p className="font-bold text-gray-900 text-sm">{entry.courseName}</p>
                   <p className="text-[10px] text-gray-500 font-bold uppercase tracking-widest mt-1">
-                    {new Date(entry.timestamp).toLocaleString()}
+                    {formatDateTimeDDMMYYYY(entry.timestamp)}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1378,6 +1381,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
         <button
           type="button"
           onClick={() => {
+            onClearActiveScan?.();
             window.history.replaceState({}, '', window.location.pathname);
             verifiedScanRef.current = null;
             verifiedGpsRef.current = null;
@@ -1403,6 +1407,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
         <button
           type="button"
           onClick={() => {
+            onClearActiveScan?.();
             window.history.replaceState({}, '', window.location.pathname);
             verifiedScanRef.current = null;
             verifiedGpsRef.current = null;
@@ -1516,6 +1521,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
           <button
             type="button"
             onClick={() => {
+              onClearActiveScan?.();
               window.history.replaceState({}, '', window.location.pathname);
               verifiedScanRef.current = null;
               verifiedGpsRef.current = null;
@@ -1568,6 +1574,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
               setStudentId('');
               onSwitchToTeacher?.();
             } else {
+              onClearActiveScan?.();
               verifiedScanRef.current = null;
               verifiedGpsRef.current = null;
               setName('');

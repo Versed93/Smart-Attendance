@@ -106,20 +106,98 @@ const areStudentRostersEqual = (a: PreRegisteredStudent[] = [], b: PreRegistered
   return true;
 };
 
+const ACTIVE_QR_SCAN_STORAGE_KEY = 'attendance-active-qr-scan-v1';
+const ACTIVE_QR_SCAN_TTL_MS = 2 * 60 * 1000;
+
+interface ScannedQrBootParams {
+  token: string;
+  qrSigParam: string;
+  pinParam: boolean;
+  courseNameParam: string | null;
+  courseIdParam: string | null;
+  weekParam: string | null;
+  isOfflineScan: boolean;
+  latParam: string | null;
+  lngParam: string | null;
+  radParam: string | null;
+}
+
+const readInitialQrBootParams = (): ScannedQrBootParams => {
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlToken = urlParams.get('t') || '';
+  const urlSig = urlParams.get('sig') || '';
+  if (urlToken || urlSig) {
+    const boot: ScannedQrBootParams = {
+      token: urlToken,
+      qrSigParam: urlSig,
+      pinParam: urlParams.get('pin') === '1',
+      courseNameParam: urlParams.get('c'),
+      courseIdParam: urlParams.get('cid'),
+      weekParam: urlParams.get('w'),
+      isOfflineScan: urlParams.get('offline') === 'true',
+      latParam: urlParams.get('lat'),
+      lngParam: urlParams.get('lng'),
+      radParam: urlParams.get('rad'),
+    };
+    try {
+      window.sessionStorage.setItem(
+        ACTIVE_QR_SCAN_STORAGE_KEY,
+        JSON.stringify({ ...boot, savedAt: Date.now() })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+    return boot;
+  }
+
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_QR_SCAN_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ScannedQrBootParams> & { savedAt?: number };
+      if (
+        parsed &&
+        typeof parsed.savedAt === 'number' &&
+        Date.now() - parsed.savedAt <= ACTIVE_QR_SCAN_TTL_MS &&
+        (parsed.token || parsed.qrSigParam)
+      ) {
+        return {
+          token: String(parsed.token || ''),
+          qrSigParam: String(parsed.qrSigParam || ''),
+          pinParam: Boolean(parsed.pinParam),
+          courseNameParam: parsed.courseNameParam ?? null,
+          courseIdParam: parsed.courseIdParam ?? null,
+          weekParam: parsed.weekParam ?? null,
+          isOfflineScan: Boolean(parsed.isOfflineScan),
+          latParam: parsed.latParam ?? null,
+          lngParam: parsed.lngParam ?? null,
+          radParam: parsed.radParam ?? null,
+        };
+      }
+      window.sessionStorage.removeItem(ACTIVE_QR_SCAN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
+  return {
+    token: '',
+    qrSigParam: '',
+    pinParam: false,
+    courseNameParam: null,
+    courseIdParam: null,
+    weekParam: null,
+    isOfflineScan: false,
+    latParam: null,
+    lngParam: null,
+    radParam: null,
+  };
+};
+
 const MainApp: React.FC = () => {
   const [initialUrlParams] = useState(() => new URLSearchParams(window.location.search));
-  const [scannedQrBootParams, setScannedQrBootParams] = useState(() => ({
-    token: initialUrlParams.get('t') || '',
-    qrSigParam: initialUrlParams.get('sig') || '',
-    pinParam: initialUrlParams.get('pin') === '1',
-    courseNameParam: initialUrlParams.get('c'),
-    courseIdParam: initialUrlParams.get('cid'),
-    weekParam: initialUrlParams.get('w'),
-    isOfflineScan: initialUrlParams.get('offline') === 'true',
-    latParam: initialUrlParams.get('lat'),
-    lngParam: initialUrlParams.get('lng'),
-    radParam: initialUrlParams.get('rad'),
-  }));
+  const [scannedQrBootParams, setScannedQrBootParams] = useState<ScannedQrBootParams>(() =>
+    readInitialQrBootParams()
+  );
   const {
     token,
     qrSigParam,
@@ -146,13 +224,19 @@ const MainApp: React.FC = () => {
       lngParam: null,
       radParam: null,
     });
+    try {
+      window.sessionStorage.removeItem(ACTIVE_QR_SCAN_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     scrubQrUrlFromAddressBar();
   }, []);
 
+  const hasQrBootParam = Boolean(token || qrSigParam);
   const testEmailParam = initialUrlParams.get('test_email');
-  const [isDemoMode, setIsDemoMode] = useState(() => initialUrlParams.get('demo') === '1' && !token);
+  const [isDemoMode, setIsDemoMode] = useState(() => initialUrlParams.get('demo') === '1' && !hasQrBootParam);
   const [initialDemoSnapshot] = useState<DemoSandboxSnapshot | null>(() =>
-    initialUrlParams.get('demo') === '1' && !token ? createDemoSandboxSnapshot() : null
+    initialUrlParams.get('demo') === '1' && !hasQrBootParam ? createDemoSandboxSnapshot() : null
   );
   const [demoNotice, setDemoNotice] = useState<string>('');
   const demoPinRef = useRef<string>('4829');
@@ -174,7 +258,7 @@ const MainApp: React.FC = () => {
   );
 
   const [isAuthenticated, setIsAuthenticated] = useState(() => Boolean(initialDemoSnapshot));
-  const [isRestoringSession, setIsRestoringSession] = useState(() => !initialDemoSnapshot && !token);
+  const [isRestoringSession, setIsRestoringSession] = useState(() => !initialDemoSnapshot && !hasQrBootParam);
   const [introMinDone, setIntroMinDone] = useState(false);
   const [splashDismissed, setSplashDismissed] = useState(false);
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
@@ -193,12 +277,12 @@ const MainApp: React.FC = () => {
   }, [isBootLoading, splashDismissed]);
 
   // Always direct root URL opens to Main Access ('teacher' -> LoginView when unauthenticated),
-  // reserving 'student' view strictly for QR scan links (?t=...) or active Kiosk sessions.
+  // reserving 'student' view strictly for QR scan links (?t=... / ?sig=...) or active Kiosk sessions.
   const initialView: View = initialDemoSnapshot
     ? 'teacher'
     : testEmailParam === 'verified'
       ? 'teacher'
-      : token
+      : hasQrBootParam
         ? 'student'
         : 'teacher';
 
@@ -494,7 +578,7 @@ const MainApp: React.FC = () => {
       try {
         const [cfgRes, sessionRes] = await Promise.all([
           fetch('/api/config/public', { cache: 'no-store', credentials: 'same-origin' }),
-          !token
+          !hasQrBootParam
             ? fetch('/api/auth/session', {
                 cache: 'no-store',
                 credentials: 'same-origin',
@@ -550,7 +634,7 @@ const MainApp: React.FC = () => {
     };
     void loadBootState();
     return () => { cancelled = true; };
-  }, [isDemoMode, token]);
+  }, [hasQrBootParam, isDemoMode]);
 
   const syncAllCloudState = useCallback(async () => {
     if (isDemoMode) return;
@@ -3321,6 +3405,7 @@ const MainApp: React.FC = () => {
               isDemoMode={isDemoMode}
               knownStudents={isKioskMode || isDemoMode ? knownStudents : []}
               onSessionScanned={handleSessionScanned}
+              onClearActiveScan={clearInitialQrParams}
               onSwitchToTeacher={handleSwitchToTeacher}
               onSubmitSupportInquiry={handleSubmitSupportInquiry}
             />

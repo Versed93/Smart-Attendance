@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import QRCode from 'qrcode';
 import { BrandLogoIcon } from './icons/BrandLogoIcon';
 import { XMarkIcon } from './icons/XMarkIcon';
@@ -10,6 +10,7 @@ import {
   postClassroomWindowClosed,
   readClassroomSyncState,
   requestAdaptiveFullscreen,
+  toPublicAppBaseUrl,
   type ClassroomSyncPayload,
 } from '../utils/classroomWindow';
 
@@ -50,9 +51,9 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
   onToggleFullscreen,
   isFullscreen = false,
 }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const qrSlotRef = useRef<HTMLDivElement | null>(null);
+  const [qrImageUrl, setQrImageUrl] = useState<string>('');
 
   const [viewportHeight, setViewportHeight] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerHeight : 800
@@ -65,17 +66,14 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
   useEffect(() => {
     const updateContainer = () => {
       const el = containerRef.current;
-      if (el) {
-        setViewportHeight(el.clientHeight || window.innerHeight);
-      } else {
-        setViewportHeight(window.innerHeight);
-      }
+      const nextHeight = el ? el.clientHeight || window.innerHeight : window.innerHeight;
+      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+
       const slot = qrSlotRef.current;
       if (slot) {
-        setSlotDims({
-          width: slot.clientWidth,
-          height: slot.clientHeight,
-        });
+        const w = slot.clientWidth;
+        const h = slot.clientHeight;
+        setSlotDims((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
       }
     };
 
@@ -110,23 +108,31 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
   const qrBorderWidth = qrCardSize < 220 ? 4 : 8;
 
   useEffect(() => {
-    if (!canvasRef.current || !qrData || geoPending) return;
-    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-    const renderSize = Math.min(Math.max(Math.round(qrCardSize * dpr), 480), 1200);
+    if (!qrData || geoPending) return;
+    let cancelled = false;
 
-    QRCode.toCanvas(
-      canvasRef.current,
+    void QRCode.toDataURL(
       qrData,
       {
-        width: renderSize,
+        width: 720,
         margin: qrMargin,
         errorCorrectionLevel: qrErrorCorrection.toLowerCase() as 'low' | 'medium' | 'quartile' | 'high',
       },
-      (err) => {
-        if (err) console.error(err);
+      (err, url) => {
+        if (err) {
+          console.error(err);
+          return;
+        }
+        if (!cancelled && url) {
+          setQrImageUrl(url);
+        }
       }
     );
-  }, [qrData, qrErrorCorrection, qrMargin, qrCardSize, geoPending]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [qrData, qrErrorCorrection, qrMargin, geoPending]);
 
   return (
     <div
@@ -302,7 +308,7 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
         >
           <div
             onContextMenu={(e) => e.preventDefault()}
-            className="bg-white shadow-2xl aspect-square flex items-center justify-center relative border-brand-primary/10 shrink-0 transition-[width,height] duration-150 select-none"
+            className="bg-white shadow-2xl aspect-square flex items-center justify-center relative border-brand-primary/10 shrink-0 select-none"
             style={{
               width: `${qrCardSize}px`,
               height: `${qrCardSize}px`,
@@ -312,18 +318,24 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
               WebkitTouchCallout: 'none',
             }}
           >
-            {geoPending ? (
+            {geoPending || !qrImageUrl ? (
               <div className="flex flex-col items-center justify-center text-center p-4 gap-3">
                 <div className="animate-spin h-9 w-9 border-4 border-indigo-600 border-t-transparent rounded-full"></div>
-                <p className="text-xs sm:text-sm font-bold text-gray-700">Locking classroom geolocation...</p>
+                <p className="text-xs sm:text-sm font-bold text-gray-700">
+                  {geoPending ? 'Locking classroom geolocation...' : 'Preparing live QR code...'}
+                </p>
               </div>
             ) : (
-              <canvas
-                ref={canvasRef}
+              <img
+                src={qrImageUrl}
+                alt="Live Attendance QR Code"
                 draggable={false}
                 onContextMenu={(e) => e.preventDefault()}
-                className="!w-full !h-full pointer-events-none select-none"
-                style={{ borderRadius: `${qrInnerRadius}px` }}
+                className="w-full h-full object-contain pointer-events-none select-none"
+                style={{
+                  borderRadius: `${qrInnerRadius}px`,
+                  imageRendering: 'pixelated',
+                }}
               />
             )}
           </div>
@@ -359,7 +371,7 @@ export const StandaloneClassroomView: React.FC = () => {
     return {
       active: true,
       geoPending: false,
-      baseUrl: window.location.origin + window.location.pathname,
+      baseUrl: toPublicAppBaseUrl(window.location.origin + window.location.pathname),
       courseName: urlCourse,
       courseId: urlCid || undefined,
       selectedWeek: urlWeek,
@@ -375,6 +387,7 @@ export const StandaloneClassroomView: React.FC = () => {
   });
 
   const [currentTime, setCurrentTime] = useState(() => new Date());
+  const [fallbackBootIat] = useState<number>(() => Date.now());
   const [fallbackToken, setFallbackToken] = useState<{
     qrToken?: string;
     qrTokenIat?: number;
@@ -382,14 +395,23 @@ export const StandaloneClassroomView: React.FC = () => {
     pinRequired?: boolean;
     classroomPin?: string;
   }>({});
-  const effectiveToken = syncState.qrToken || fallbackToken.qrToken;
-  const effectiveIat = syncState.qrTokenIat || fallbackToken.qrTokenIat;
+  const effectiveToken =
+    syncState.qrToken && (!fallbackToken.qrTokenIat || (syncState.qrTokenIat || 0) >= fallbackToken.qrTokenIat)
+      ? syncState.qrToken
+      : fallbackToken.qrToken;
+  const effectiveIat =
+    syncState.qrToken && (!fallbackToken.qrTokenIat || (syncState.qrTokenIat || 0) >= fallbackToken.qrTokenIat)
+      ? syncState.qrTokenIat
+      : fallbackToken.qrTokenIat;
   const effectivePinRequired =
     syncState.pinRequired !== undefined ? syncState.pinRequired : fallbackToken.pinRequired;
   const effectivePin = syncState.classroomPin || fallbackToken.classroomPin;
 
-  const [qrData, setQrData] = useState<string>(() =>
-    buildAttendanceQrUrl({
+  const qrData = useMemo(() => {
+    if (!effectiveToken && !isDemoClassroomMode()) {
+      return '';
+    }
+    return buildAttendanceQrUrl({
       baseUrl: syncState.baseUrl,
       selectedWeek: syncState.selectedWeek,
       courseName: syncState.courseName,
@@ -398,10 +420,22 @@ export const StandaloneClassroomView: React.FC = () => {
       isGeoEnabled: syncState.isGeoEnabled,
       teacherLocation: syncState.teacherLocation,
       qrToken: effectiveToken,
-      qrTokenIat: effectiveIat,
+      qrTokenIat: effectiveIat || fallbackBootIat,
       pinRequired: effectivePinRequired,
-    })
-  );
+    });
+  }, [
+    syncState.baseUrl,
+    syncState.selectedWeek,
+    syncState.courseName,
+    syncState.courseId,
+    syncState.isOfflineMode,
+    syncState.isGeoEnabled,
+    syncState.teacherLocation,
+    effectiveToken,
+    effectiveIat,
+    effectivePinRequired,
+    fallbackBootIat,
+  ]);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => Boolean(document.fullscreenElement));
 
   const handleCloseWindow = useCallback(() => {
@@ -440,22 +474,36 @@ export const StandaloneClassroomView: React.FC = () => {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
+  const syncTokenMetaRef = useRef<{ qrToken?: string; qrTokenIat?: number; pinRequired?: boolean; classroomPin?: string }>({});
+  const fallbackIatRef = useRef<number>(0);
+
+  useEffect(() => {
+    syncTokenMetaRef.current = {
+      qrToken: syncState.qrToken,
+      qrTokenIat: syncState.qrTokenIat,
+      pinRequired: syncState.pinRequired,
+      classroomPin: syncState.classroomPin,
+    };
+    fallbackIatRef.current = fallbackToken.qrTokenIat || 0;
+  }, [syncState.qrToken, syncState.qrTokenIat, syncState.pinRequired, syncState.classroomPin, fallbackToken.qrTokenIat]);
+
   useEffect(() => {
     const refreshFallbackTokenIfNeeded = () => {
-      if (new URLSearchParams(window.location.search).get('demo') === '1') {
-        const tokenAge = Date.now() - (syncState.qrTokenIat || 0);
-        const fallbackAge = Date.now() - (fallbackToken.qrTokenIat || 0);
-        if (syncState.qrToken && tokenAge < 15000) return;
-        if (fallbackToken.qrToken && fallbackAge < 15000) return;
+      const { qrToken, qrTokenIat, pinRequired, classroomPin } = syncTokenMetaRef.current;
+      if (isDemoClassroomMode()) {
+        const tokenAge = Date.now() - (qrTokenIat || 0);
+        const fallbackAge = Date.now() - fallbackIatRef.current;
+        if (qrToken && tokenAge < 15000) return;
+        if (fallbackIatRef.current && fallbackAge < 15000) return;
         const now = Date.now();
         setFallbackToken({
           qrToken: `demo_qr_${now}`,
           qrTokenIat: now,
           qrTokenExpiresAt: now + 60000,
-          pinRequired: Boolean(syncState.pinRequired),
-          classroomPin: syncState.classroomPin || '4829',
+          pinRequired: Boolean(pinRequired),
+          classroomPin: classroomPin || '4829',
         });
-      } else if (typeof BroadcastChannel !== 'undefined' && (!syncState.qrToken || Date.now() - (syncState.qrTokenIat || 0) >= 16000)) {
+      } else if (typeof BroadcastChannel !== 'undefined' && (!qrToken || Date.now() - (qrTokenIat || 0) >= 16000)) {
         try {
           const ch = new BroadcastChannel(getClassroomChannelName());
           ch.postMessage({ type: 'CLASSROOM_REQUEST_STATE' });
@@ -466,37 +514,13 @@ export const StandaloneClassroomView: React.FC = () => {
       }
     };
 
-    const updateTick = () => {
+    refreshFallbackTokenIfNeeded();
+    const timer = setInterval(() => {
       setCurrentTime(new Date());
       refreshFallbackTokenIfNeeded();
-      const activeTok =
-        syncState.qrToken && (!fallbackToken.qrTokenIat || (syncState.qrTokenIat || 0) >= fallbackToken.qrTokenIat)
-          ? syncState.qrToken
-          : fallbackToken.qrToken;
-      const activeIat =
-        syncState.qrToken && (!fallbackToken.qrTokenIat || (syncState.qrTokenIat || 0) >= fallbackToken.qrTokenIat)
-          ? syncState.qrTokenIat
-          : fallbackToken.qrTokenIat;
-
-      setQrData(
-        buildAttendanceQrUrl({
-          baseUrl: syncState.baseUrl,
-          selectedWeek: syncState.selectedWeek,
-          courseName: syncState.courseName,
-          courseId: syncState.courseId,
-          isOfflineMode: syncState.isOfflineMode,
-          isGeoEnabled: syncState.isGeoEnabled,
-          teacherLocation: syncState.teacherLocation,
-          qrToken: activeTok,
-          qrTokenIat: activeIat,
-          pinRequired: effectivePinRequired,
-        })
-      );
-    };
-    updateTick();
-    const timer = setInterval(updateTick, 1000);
+    }, 1000);
     return () => clearInterval(timer);
-  }, [syncState, fallbackToken.qrToken, fallbackToken.qrTokenIat, effectivePinRequired]);
+  }, []);
 
   useEffect(() => {
     let channel: BroadcastChannel | null = null;
