@@ -25,6 +25,7 @@ import { formatDateDDMMYYYY, formatDateTimeDDMMYYYY } from './utils/dateFormat.t
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_NAME = 'sa_session';
 const ACTIVATION_PIN_EXPIRY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SUPPORT_EMAIL = 'support@smartattend.plus';
 
 const loadLocalEnvIfPresent = () => {
   const loader = (process as unknown as { loadEnvFile?: (path?: string) => void }).loadEnvFile;
@@ -1062,12 +1063,28 @@ async function ensureAdminUserExists(): Promise<StoredAppUser | null> {
   return adminUser;
 }
 
+function stripCrlf(raw: string): string {
+  return String(raw || '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function extractValidEmail(raw: string): string {
+  const cleaned = stripCrlf(raw);
+  if (!cleaned) return '';
+  const angleMatch = cleaned.match(/<([^<>\s]+@[^<>\s]+\.[^<>\s]+)>/);
+  const candidate = (angleMatch ? angleMatch[1] : cleaned).trim().toLowerCase();
+  if (candidate.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(candidate)) {
+    return '';
+  }
+  return candidate;
+}
+
 async function getAppConfig(): Promise<{
   scriptUrl: string;
   scriptSecret: string;
   scriptSecretFromEnv: boolean;
   integrationType: IntegrationType;
   adminEmail: string;
+  supportEmail: string;
   airtableToken: string;
   airtableFromEnv: boolean;
   airtableBaseId: string;
@@ -1089,6 +1106,9 @@ async function getAppConfig(): Promise<{
       ? cfg.integration_type
       : 'google_sheets';
   const adminEmail = typeof cfg.admin_email === 'string' ? cfg.admin_email.trim() : '';
+  const dbSupportEmail = typeof cfg.support_email === 'string' ? extractValidEmail(cfg.support_email) : '';
+  const envSupportEmail = extractValidEmail(normalizeEnvString(process.env.SUPPORT_EMAIL));
+  const supportEmail = dbSupportEmail || envSupportEmail || DEFAULT_SUPPORT_EMAIL;
   const envAirtableToken = normalizeEnvString(process.env.AIRTABLE_TOKEN);
   const dbAirtableToken = typeof cfg.airtable_token === 'string' ? cfg.airtable_token.trim() : '';
   const airtableToken = envAirtableToken || dbAirtableToken;
@@ -1107,6 +1127,7 @@ async function getAppConfig(): Promise<{
     scriptSecretFromEnv: Boolean(envSecret),
     integrationType,
     adminEmail,
+    supportEmail,
     airtableToken,
     airtableFromEnv: Boolean(envAirtableToken),
     airtableBaseId,
@@ -1335,6 +1356,83 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function parseEmailAddressHeader(raw: string): { displayName: string; email: string } {
+  const cleaned = stripCrlf(raw);
+  if (!cleaned) return { displayName: '', email: '' };
+  const angleMatch = cleaned.match(/^(.*?)<([^<>\s]+@[^<>\s]+\.[^<>\s]+)>$/);
+  if (angleMatch) {
+    const displayName = angleMatch[1].replace(/^["'\s]+|["'\s]+$/g, '').trim();
+    const email = extractValidEmail(angleMatch[2]);
+    return { displayName, email };
+  }
+  const email = extractValidEmail(cleaned);
+  return { displayName: '', email };
+}
+
+function stripHtmlToPlainText(rawHtml: string): string {
+  if (!rawHtml) return '';
+  return rawHtml
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<(br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function isAutomatedMailerAddress(email: string, supportEmail: string): boolean {
+  const clean = extractValidEmail(email);
+  if (!clean) return true;
+  if (clean === extractValidEmail(supportEmail)) return true;
+  return /^(no[-_.]?reply|noreply|mailer-daemon|postmaster|bounce)@/i.test(clean);
+}
+
+function verifyResendSvixSignature(req: Request & { rawBody?: string }, secret: string): boolean {
+  const svixId = String(req.headers['svix-id'] || '').trim();
+  const svixTimestamp = String(req.headers['svix-timestamp'] || '').trim();
+  const svixSignature = String(req.headers['svix-signature'] || '').trim();
+  const rawBody = typeof req.rawBody === 'string' ? req.rawBody : '';
+  if (!svixId || !svixTimestamp || !svixSignature || !rawBody || !secret) {
+    return false;
+  }
+  const tsSec = Number(svixTimestamp);
+  if (!Number.isFinite(tsSec) || Math.abs(Math.floor(Date.now() / 1000) - tsSec) > 300) {
+    return false;
+  }
+  const secretBase64 = secret.startsWith('whsec_') ? secret.slice(6) : secret;
+  let secretBytes: Buffer;
+  try {
+    secretBytes = Buffer.from(secretBase64, 'base64');
+  } catch {
+    return false;
+  }
+  if (secretBytes.length === 0) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', secretBytes)
+    .update(`${svixId}.${svixTimestamp}.${rawBody}`)
+    .digest('base64');
+
+  const candidates = svixSignature
+    .split(' ')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (const candidate of candidates) {
+    const [version, sig] = candidate.split(',');
+    if (version === 'v1' && sig && timingSafeStringEqual(sig, expectedSig)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getEmailDeliveryStatus(scriptUrl?: string): EmailDeliveryStatus {
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
   const smtpUrl = (process.env.SMTP_URL || '').trim();
@@ -1382,17 +1480,22 @@ async function sendDirectEmail(params: {
   subject: string;
   text: string;
   html: string;
+  from?: string;
+  replyTo?: string;
 }): Promise<{ ok: boolean; provider: EmailProviderType; error?: string }> {
-  const recipient = params.to.trim();
+  const recipient = extractValidEmail(params.to);
   if (!recipient) {
-    return { ok: false, provider: 'none', error: 'Recipient email address is empty.' };
+    return { ok: false, provider: 'none', error: 'Recipient email address is empty or invalid.' };
   }
+  const cleanSubject = stripCrlf(params.subject).slice(0, 200);
+  const cleanReplyTo = params.replyTo ? extractValidEmail(params.replyTo) : '';
+  const customFrom = params.from ? stripCrlf(params.from) : '';
 
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
-  const emailFrom = (process.env.EMAIL_FROM || '').trim();
+  const emailFrom = stripCrlf(process.env.EMAIL_FROM || '');
 
   if (resendKey) {
-    const fromAddr = emailFrom || 'Smart Attendance <onboarding@resend.dev>';
+    const fromAddr = customFrom || emailFrom || 'Smart Attendance <onboarding@resend.dev>';
     try {
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
@@ -1403,7 +1506,8 @@ async function sendDirectEmail(params: {
         body: JSON.stringify({
           from: fromAddr,
           to: [recipient],
-          subject: params.subject,
+          ...(cleanReplyTo ? { reply_to: cleanReplyTo } : {}),
+          subject: cleanSubject,
           text: params.text,
           html: params.html,
         }),
@@ -1434,7 +1538,7 @@ async function sendDirectEmail(params: {
   const smtpSecure = String(process.env.SMTP_SECURE || '').toLowerCase() === 'true' || smtpPort === 465;
 
   if (smtpUrl || (smtpHost && smtpUser && smtpPass)) {
-    const fromAddr = emailFrom || (smtpUser ? `Smart Attendance <${smtpUser}>` : 'no-reply@localhost');
+    const fromAddr = customFrom || emailFrom || (smtpUser ? `Smart Attendance <${smtpUser}>` : 'no-reply@localhost');
     try {
       const transporter = smtpUrl
         ? nodemailer.createTransport(smtpUrl)
@@ -1447,7 +1551,8 @@ async function sendDirectEmail(params: {
       await transporter.sendMail({
         from: fromAddr,
         to: recipient,
-        subject: params.subject,
+        ...(cleanReplyTo ? { replyTo: cleanReplyTo } : {}),
+        subject: cleanSubject,
         text: params.text,
         html: params.html,
       });
@@ -1462,6 +1567,99 @@ async function sendDirectEmail(params: {
   }
 
   return { ok: false, provider: 'none', error: 'No built-in email provider configured.' };
+}
+
+async function dispatchSupportReceiptEmail(params: {
+  toEmail: string;
+  senderName: string;
+  referenceCode: string;
+  subject: string;
+  supportEmail: string;
+  createdAt: number;
+  scriptUrl?: string;
+}): Promise<boolean> {
+  const status = getEmailDeliveryStatus(params.scriptUrl);
+  if (status.provider !== 'resend' && status.provider !== 'smtp') return false;
+  if (isAutomatedMailerAddress(params.toEmail, params.supportEmail)) return false;
+
+  const formattedDate = formatDateTimeDDMMYYYY(params.createdAt);
+  const safeName = escapeHtml(params.senderName || 'there');
+  const safeRef = escapeHtml(params.referenceCode);
+  const safeSubject = escapeHtml(params.subject);
+  const safeSupport = escapeHtml(params.supportEmail);
+
+  const res = await sendDirectEmail({
+    to: params.toEmail,
+    replyTo: params.supportEmail,
+    subject: `[${params.referenceCode}] Support Request Received — ${params.subject}`,
+    text:
+      `Hello ${params.senderName || 'there'},\n\n` +
+      `Thank you for contacting Smart Attendance Support.\n` +
+      `Your request has been logged in our Support Desk dashboard.\n\n` +
+      `Ticket Reference: ${params.referenceCode}\n` +
+      `Subject: ${params.subject}\n` +
+      `Submitted: ${formattedDate}\n` +
+      `Support Email: ${params.supportEmail}\n\n` +
+      `Our administrator will review your inquiry and reply shortly.\n`,
+    html:
+      `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #e5e7eb;border-radius:14px;">` +
+      `<p style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.12em;color:#4f46e5;margin:0 0 6px;">Smart Attendance Support Desk</p>` +
+      `<h2 style="color:#111827;margin:0 0 12px;">Support Request Received</h2>` +
+      `<p style="color:#374151;font-size:14px;">Hello <strong>${safeName}</strong>,</p>` +
+      `<p style="color:#4b5563;font-size:14px;">Your message has been received by our Support Desk team. Please keep your reference code for follow-up:</p>` +
+      `<div style="margin:16px 0;padding:14px 16px;background:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;">` +
+      `<div style="font-size:11px;color:#4338ca;font-weight:700;text-transform:uppercase;">Ticket Reference</div>` +
+      `<div style="font-family:monospace;font-size:20px;font-weight:800;color:#312e81;margin-top:2px;">${safeRef}</div>` +
+      `</div>` +
+      `<p style="color:#374151;font-size:13px;"><strong>Subject:</strong> ${safeSubject}<br/><strong>Received:</strong> ${escapeHtml(formattedDate)}<br/><strong>Support Desk:</strong> ${safeSupport}</p>` +
+      `</div>`,
+  }).catch(() => ({ ok: false, provider: status.provider, error: 'Receipt email failed' }));
+  return Boolean(res.ok);
+}
+
+async function dispatchSupportReplyEmail(params: {
+  toEmail: string;
+  senderName: string;
+  referenceCode: string;
+  subject: string;
+  replyMessage: string;
+  repliedBy: string;
+  repliedAt: number;
+  supportEmail: string;
+  scriptUrl?: string;
+}): Promise<boolean> {
+  const status = getEmailDeliveryStatus(params.scriptUrl);
+  if (status.provider !== 'resend' && status.provider !== 'smtp') return false;
+  if (isAutomatedMailerAddress(params.toEmail, params.supportEmail)) return false;
+
+  const formattedDate = formatDateTimeDDMMYYYY(params.repliedAt);
+  const safeName = escapeHtml(params.senderName || 'there');
+  const safeRef = escapeHtml(params.referenceCode);
+  const safeSubject = escapeHtml(params.subject);
+  const safeReply = escapeHtml(params.replyMessage).replace(/\n/g, '<br/>');
+  const safeReplier = escapeHtml(params.repliedBy || 'Support Team');
+  const safeSupport = escapeHtml(params.supportEmail);
+
+  const res = await sendDirectEmail({
+    to: params.toEmail,
+    replyTo: params.supportEmail,
+    subject: `Re: [${params.referenceCode}] ${params.subject}`,
+    text:
+      `Hello ${params.senderName || 'there'},\n\n` +
+      `Smart Attendance Support Desk has replied to your ticket (${params.referenceCode}):\n\n` +
+      `${params.replyMessage}\n\n` +
+      `Replied by: ${params.repliedBy || 'Support Team'} on ${formattedDate}\n` +
+      `Need more help? Reply to ${params.supportEmail}\n`,
+    html:
+      `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #e5e7eb;border-radius:14px;">` +
+      `<p style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.12em;color:#059669;margin:0 0 6px;">Support Desk Reply · ${safeRef}</p>` +
+      `<h2 style="color:#111827;margin:0 0 12px;">Re: ${safeSubject}</h2>` +
+      `<p style="color:#374151;font-size:14px;">Hello <strong>${safeName}</strong>,</p>` +
+      `<div style="margin:14px 0;padding:14px 16px;background:#f9fafb;border-left:4px solid #4f46e5;border-radius:8px;color:#111827;font-size:14px;line-height:1.55;">${safeReply}</div>` +
+      `<p style="color:#6b7280;font-size:12px;">Replied by <strong>${safeReplier}</strong> on ${escapeHtml(formattedDate)}.<br/>Reply directly to <a href="mailto:${safeSupport}" style="color:#4f46e5;">${safeSupport}</a> if you need further assistance.</p>` +
+      `</div>`,
+  }).catch(() => ({ ok: false, provider: status.provider, error: 'Reply email failed' }));
+  return Boolean(res.ok);
 }
 
 async function dispatchSignupApprovalEmails(params: {
@@ -2273,10 +2471,18 @@ export function createApiApp(): express.Express {
     }
     next();
   });
-  app.use(express.json({ limit: '5mb' }));
+  app.use(
+    express.json({
+      limit: '5mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
 
   const authLimiter = createRateLimiter({ windowMs: 5 * 60 * 1000, max: 15, keyPrefix: 'auth' });
   const supportLimiter = createRateLimiter({ windowMs: 5 * 60 * 1000, max: 10, keyPrefix: 'support' });
+  const inboundSupportLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 60, keyPrefix: 'support-inbound' });
   const qrIpLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 3000, keyPrefix: 'qr-ip' });
   const qrDeviceLimiter = createRateLimiter({
     windowMs: 60 * 1000,
@@ -2312,12 +2518,14 @@ export function createApiApp(): express.Express {
       res.json({
         integrationType: cfg.integrationType,
         adminEmailConfigured: Boolean(cfg.adminEmail),
+        supportEmail: cfg.supportEmail,
         needsAdminSetup: !adminUser || (!adminUser.passwordHash && !adminUser.password),
       });
     } catch {
       res.json({
         integrationType: 'google_sheets',
         adminEmailConfigured: false,
+        supportEmail: DEFAULT_SUPPORT_EMAIL,
         needsAdminSetup: false,
       });
     }
@@ -3823,7 +4031,7 @@ export function createApiApp(): express.Express {
         auth.role === 'admin' ? fbGet<Record<string, AdminSessionActivity>>('admin_logins') : Promise.resolve(null),
         auth.role === 'admin' ? fbGet<Record<string, AdminNotification>>('admin_notifications') : Promise.resolve(null),
         fbGet<Record<string, UserNotification>>(`user_notifications/${auth.uid}`),
-        auth.role === 'admin' ? fbGet<Record<string, SupportInquiry>>('support_inquiries') : Promise.resolve(null),
+        fbGet<Record<string, SupportInquiry>>('support_inquiries'),
       ]);
 
       const allCourses = coursesObj && typeof coursesObj === 'object'
@@ -3911,12 +4119,19 @@ export function createApiApp(): express.Express {
               .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
           : [];
 
-      const supportInquiries: SupportInquiry[] =
-        auth.role === 'admin' && supportInquiriesObj && typeof supportInquiriesObj === 'object'
+      const allSupportItems: SupportInquiry[] =
+        supportInquiriesObj && typeof supportInquiriesObj === 'object'
           ? Object.values(supportInquiriesObj)
               .filter((item) => item && item.id)
               .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
           : [];
+
+      const supportInquiries: SupportInquiry[] =
+        auth.role === 'admin' ? allSupportItems : [];
+
+      const mySupportInquiries: SupportInquiry[] = allSupportItems.filter(
+        (item) => item.ownerId === auth.uid || item.senderUserId === auth.uid
+      );
 
       const rawUserPref = userPref as ({ activeCourse?: string; selectedWeek?: string; ownerId?: string } | null);
       const scopedUserPref =
@@ -3938,6 +4153,7 @@ export function createApiApp(): express.Express {
           firebaseConfigured: auth.role === 'admin' ? Boolean(getFirebaseDbUrlOptional()) : false,
           integrationType: cfg.integrationType,
           adminEmail: auth.role === 'admin' ? cfg.adminEmail : '',
+          supportEmail: cfg.supportEmail,
           airtableConfigured: auth.role === 'admin' ? Boolean(cfg.airtableToken && cfg.airtableBaseId) : false,
           airtableFromEnv: auth.role === 'admin' ? cfg.airtableFromEnv : false,
           airtableBaseId: auth.role === 'admin' ? cfg.airtableBaseId : '',
@@ -3953,6 +4169,7 @@ export function createApiApp(): express.Express {
         notifications,
         userNotifications,
         supportInquiries,
+        mySupportInquiries,
       });
     } catch {
       res.status(500).json({ success: false, error: 'Failed to sync dashboard state.' });
@@ -5824,6 +6041,21 @@ export function createApiApp(): express.Express {
         await fbPut('app_config/admin_email', req.body.adminEmail.trim());
         updates.adminEmail = req.body.adminEmail.trim();
       }
+      if (typeof req.body?.supportEmail === 'string') {
+        const rawSupport = req.body.supportEmail.trim();
+        if (!rawSupport) {
+          await fbDelete('app_config/support_email');
+          updates.supportEmail = DEFAULT_SUPPORT_EMAIL;
+        } else {
+          const validSupport = extractValidEmail(rawSupport);
+          if (!validSupport) {
+            res.status(400).json({ success: false, error: 'Please enter a valid official support email address.' });
+            return;
+          }
+          await fbPut('app_config/support_email', validSupport);
+          updates.supportEmail = validSupport;
+        }
+      }
       res.json({ success: true, updates });
     } catch {
       res.status(500).json({ success: false, error: 'Failed to update system configuration.' });
@@ -6561,9 +6793,10 @@ export function createApiApp(): express.Express {
 
   app.post('/api/support/inquiries', supportLimiter, async (req: Request, res: Response) => {
     try {
-      const senderName = String(req.body?.senderName || '').trim().slice(0, 100);
-      const senderContact = String(req.body?.senderContact || '').trim().slice(0, 140);
-      const subject = String(req.body?.subject || '').trim().slice(0, 140);
+      const cfg = await getAppConfig();
+      const senderName = stripCrlf(String(req.body?.senderName || '')).slice(0, 100);
+      const senderContact = stripCrlf(String(req.body?.senderContact || '')).slice(0, 140);
+      const subject = stripCrlf(String(req.body?.subject || '')).slice(0, 140);
       const message = String(req.body?.message || '').trim().slice(0, 2000);
       const rawCategory = String(req.body?.category || 'general').trim() as SupportInquiryCategory;
       const category: SupportInquiryCategory = ALLOWED_SUPPORT_CATEGORIES.has(rawCategory)
@@ -6585,6 +6818,7 @@ export function createApiApp(): express.Express {
 
       let senderUserId: string | undefined;
       let senderUsername: string | undefined;
+      let authenticatedUserEmail = '';
       let senderRole: SupportInquiry['senderRole'] =
         req.body?.senderRole === 'student'
           ? 'student'
@@ -6597,6 +6831,7 @@ export function createApiApp(): express.Express {
         viaCookie: false,
         errorStatus: 401,
         errorMessage: '',
+        userRecord: null,
       }));
       if (verified?.auth) {
         if (verified.viaCookie && !isValidCookieMutationRequest(req)) {
@@ -6606,18 +6841,37 @@ export function createApiApp(): express.Express {
         senderUserId = verified.auth.uid;
         senderUsername = verified.auth.username;
         senderRole = verified.auth.role;
+        authenticatedUserEmail = extractValidEmail(String(verified.userRecord?.email || ''));
       }
 
+      const senderEmail = extractValidEmail(senderContact) || authenticatedUserEmail || '';
       const now = Date.now();
       const inquiryId = `inq_${now}_${crypto.randomBytes(4).toString('hex')}`;
       const referenceCode = `SUP-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+      let emailReceiptSent = false;
+      if (senderEmail) {
+        emailReceiptSent = await dispatchSupportReceiptEmail({
+          toEmail: senderEmail,
+          senderName,
+          referenceCode,
+          subject,
+          supportEmail: cfg.supportEmail,
+          createdAt: now,
+          scriptUrl: cfg.scriptUrl,
+        });
+      }
 
       const inquiry: SupportInquiry = {
         id: inquiryId,
         ownerId: senderUserId || 'admin',
         referenceCode,
+        source: 'web_form',
         senderName,
-        senderContact,
+        senderContact: senderContact || senderEmail,
+        ...(senderEmail ? { senderEmail } : {}),
+        recipientEmail: cfg.supportEmail,
+        emailReceiptSent,
         senderRole,
         ...(senderUserId ? { senderUserId } : {}),
         ...(senderUsername ? { senderUsername } : {}),
@@ -6637,11 +6891,202 @@ export function createApiApp(): express.Express {
           id: inquiry.id,
           referenceCode: inquiry.referenceCode,
           createdAt: inquiry.createdAt,
+          emailReceiptSent,
         },
-        message: `Your inquiry (${referenceCode}) has been delivered to the Admin Inbox.`,
+        message: `Your inquiry (${referenceCode}) has been received by the Support Desk (${cfg.supportEmail}).`,
       });
     } catch {
       res.status(500).json({ success: false, message: 'Could not send support inquiry right now.' });
+    }
+  });
+
+  app.post('/api/support/inbound-email', inboundSupportLimiter, async (req: Request, res: Response) => {
+    try {
+      const configuredSecret = normalizeEnvString(process.env.SUPPORT_INBOUND_SECRET);
+      const configuredResendWebhookSecret = normalizeEnvString(process.env.RESEND_WEBHOOK_SECRET);
+      if (!configuredSecret && !configuredResendWebhookSecret) {
+        res.status(503).json({
+          success: false,
+          error: 'Direct email inbound webhook is not configured on this server.',
+        });
+        return;
+      }
+
+      const headerSecret = String(req.headers['x-support-webhook-secret'] || '').trim();
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerSecret = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+      const providedSharedSecret = headerSecret || bearerSecret;
+
+      const sharedSecretValid = Boolean(
+        configuredSecret &&
+          providedSharedSecret &&
+          timingSafeStringEqual(providedSharedSecret, configuredSecret)
+      );
+      const svixValid = Boolean(
+        configuredResendWebhookSecret &&
+          verifyResendSvixSignature(req as Request & { rawBody?: string }, configuredResendWebhookSecret)
+      );
+
+      if (!sharedSecretValid && !svixValid) {
+        res.status(401).json({ success: false, error: 'Unauthorized inbound email webhook request.' });
+        return;
+      }
+
+      const rawBodyObj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      if (typeof rawBodyObj.type === 'string' && rawBodyObj.type !== 'email.received') {
+        res.json({ success: true, ignored: true, reason: 'Unsupported webhook event type.' });
+        return;
+      }
+
+      const emailPayload =
+        rawBodyObj.type === 'email.received' && rawBodyObj.data && typeof rawBodyObj.data === 'object'
+          ? (rawBodyObj.data as Record<string, unknown>)
+          : rawBodyObj;
+
+      let textBody = typeof emailPayload.text === 'string' ? emailPayload.text : '';
+      let htmlBody = typeof emailPayload.html === 'string' ? emailPayload.html : '';
+      const resendEmailId = typeof emailPayload.email_id === 'string' ? emailPayload.email_id.trim() : '';
+
+      // If Resend webhook payload omits message body, fetch from fixed Resend Receiving API endpoint
+      if (!textBody && !htmlBody && /^[a-zA-Z0-9_-]{4,128}$/.test(resendEmailId)) {
+        const resendKey = (process.env.RESEND_API_KEY || '').trim();
+        if (resendKey) {
+          const emailRes = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(resendEmailId)}`, {
+            headers: { Authorization: `Bearer ${resendKey}` },
+          }).catch(() => null);
+          if (emailRes && emailRes.ok) {
+            const fullEmail = (await emailRes.json().catch(() => null)) as Record<string, unknown> | null;
+            if (fullEmail) {
+              if (typeof fullEmail.text === 'string') textBody = fullEmail.text;
+              if (typeof fullEmail.html === 'string') htmlBody = fullEmail.html;
+            }
+          }
+        }
+      }
+
+      const parsedFrom = parseEmailAddressHeader(String(emailPayload.from || ''));
+      const senderEmail = extractValidEmail(
+        String(emailPayload.senderEmail || parsedFrom.email || '')
+      );
+      if (!senderEmail) {
+        res.status(400).json({ success: false, error: 'Missing or invalid sender email address.' });
+        return;
+      }
+
+      const rawDisplayName = stripCrlf(
+        String(emailPayload.senderName || parsedFrom.displayName || senderEmail.split('@')[0] || 'Email Sender')
+      );
+      const senderName = (rawDisplayName || senderEmail.split('@')[0]).slice(0, 100);
+      const rawSubject = stripCrlf(String(emailPayload.subject || 'Direct Email Support Inquiry')).slice(0, 140);
+      const subject = rawSubject || 'Direct Email Support Inquiry';
+
+      const plainMessage = (textBody.trim() || stripHtmlToPlainText(htmlBody) || '(No message body)').slice(0, 2000);
+      const inboundMessageId = stripCrlf(
+        String(emailPayload.messageId || emailPayload.message_id || resendEmailId || '')
+      ).slice(0, 160);
+
+      const [cfg, existingInquiriesObj, usersObj] = await Promise.all([
+        getAppConfig(),
+        fbGet<Record<string, SupportInquiry>>('support_inquiries'),
+        fbGet<Record<string, StoredAppUser>>('app_users'),
+      ]);
+
+      if (inboundMessageId && existingInquiriesObj && typeof existingInquiriesObj === 'object') {
+        const duplicate = Object.values(existingInquiriesObj).find(
+          (item) => item && item.inboundMessageId && item.inboundMessageId === inboundMessageId
+        );
+        if (duplicate) {
+          res.json({
+            success: true,
+            duplicate: true,
+            inquiry: {
+              id: duplicate.id,
+              referenceCode: duplicate.referenceCode,
+            },
+          });
+          return;
+        }
+      }
+
+      const toField = emailPayload.to;
+      const rawTo = Array.isArray(toField)
+        ? String(toField[0] || '')
+        : typeof toField === 'string'
+          ? toField
+          : '';
+      const recipientEmail = extractValidEmail(rawTo) || cfg.supportEmail;
+
+      const matchedUser = listStoredUsers(usersObj).find(
+        (u) => extractValidEmail(u.email) === senderEmail
+      );
+
+      const rawCategory = String(emailPayload.category || 'general').trim() as SupportInquiryCategory;
+      const lowerText = `${subject} ${plainMessage}`.toLowerCase();
+      const inferredCategory: SupportInquiryCategory = ALLOWED_SUPPORT_CATEGORIES.has(rawCategory)
+        ? rawCategory
+        : lowerText.includes('qr') || lowerText.includes('scan') || lowerText.includes('pin') || lowerText.includes('gps')
+          ? 'qr_attendance'
+          : lowerText.includes('password') || lowerText.includes('activate') || lowerText.includes('login') || lowerText.includes('account')
+            ? 'account_help'
+            : lowerText.includes('error') || lowerText.includes('bug') || lowerText.includes('sync')
+              ? 'technical'
+              : 'general';
+
+      const now = Date.now();
+      const inquiryId = `inq_${now}_${crypto.randomBytes(4).toString('hex')}`;
+      const referenceCode = `SUP-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+      const emailReceiptSent = await dispatchSupportReceiptEmail({
+        toEmail: senderEmail,
+        senderName,
+        referenceCode,
+        subject,
+        supportEmail: cfg.supportEmail,
+        createdAt: now,
+        scriptUrl: cfg.scriptUrl,
+      });
+
+      const senderRole: SupportInquiry['senderRole'] = matchedUser
+        ? matchedUser.role === 'admin' || matchedUser.username.toLowerCase() === 'admin'
+          ? 'admin'
+          : 'lecturer'
+        : 'visitor';
+
+      const inquiry: SupportInquiry = {
+        id: inquiryId,
+        ownerId: matchedUser?.id || 'admin',
+        referenceCode,
+        source: 'direct_email',
+        senderName,
+        senderContact: senderEmail,
+        senderEmail,
+        recipientEmail,
+        ...(inboundMessageId ? { inboundMessageId } : {}),
+        emailReceiptSent,
+        senderRole,
+        ...(matchedUser ? { senderUserId: matchedUser.id, senderUsername: matchedUser.username } : {}),
+        category: inferredCategory,
+        subject,
+        message: plainMessage,
+        status: 'open',
+        read: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await fbPut(`support_inquiries/${inquiryId}`, inquiry);
+      res.status(201).json({
+        success: true,
+        inquiry: {
+          id: inquiry.id,
+          referenceCode: inquiry.referenceCode,
+          source: inquiry.source,
+          createdAt: inquiry.createdAt,
+          emailReceiptSent,
+        },
+      });
+    } catch {
+      res.status(500).json({ success: false, error: 'Failed to process inbound support email.' });
     }
   });
 
@@ -6653,7 +7098,10 @@ export function createApiApp(): express.Express {
         res.status(400).json({ success: false, error: 'Invalid inquiry ID.' });
         return;
       }
-      const existing = await fbGet<SupportInquiry>(`support_inquiries/${inquiryId}`);
+      const [existing, cfg] = await Promise.all([
+        fbGet<SupportInquiry>(`support_inquiries/${inquiryId}`),
+        getAppConfig(),
+      ]);
       if (!existing || !existing.id) {
         res.status(404).json({ success: false, error: 'Support inquiry not found.' });
         return;
@@ -6668,6 +7116,23 @@ export function createApiApp(): express.Express {
       const hasReply = typeof req.body?.adminReply === 'string';
       const trimmedReply = hasReply ? req.body.adminReply.trim().slice(0, 1500) : undefined;
 
+      let replyEmailSent = Boolean(existing.replyEmailSent);
+      const replyTargetEmail =
+        extractValidEmail(existing.senderEmail || '') || extractValidEmail(existing.senderContact || '');
+      if (trimmedReply && replyTargetEmail && trimmedReply !== existing.adminReply) {
+        replyEmailSent = await dispatchSupportReplyEmail({
+          toEmail: replyTargetEmail,
+          senderName: existing.senderName,
+          referenceCode: existing.referenceCode,
+          subject: existing.subject,
+          replyMessage: trimmedReply,
+          repliedBy: auth.username,
+          repliedAt: now,
+          supportEmail: cfg.supportEmail,
+          scriptUrl: cfg.scriptUrl,
+        });
+      }
+
       const patchPayload: Partial<SupportInquiry> = {
         read: nextRead,
         status: trimmedReply ? 'resolved' : nextStatus,
@@ -6677,6 +7142,7 @@ export function createApiApp(): express.Express {
               adminReply: trimmedReply,
               repliedAt: now,
               repliedBy: auth.username,
+              replyEmailSent,
             }
           : {}),
       };
@@ -6688,12 +7154,12 @@ export function createApiApp(): express.Express {
         await createUserSystemNotification({
           userId: existing.senderUserId,
           type: 'support_reply',
-          title: `Admin Reply (${existing.referenceCode})`,
+          title: `Support Desk Reply (${existing.referenceCode})`,
           message: `Re: "${existing.subject}" — ${trimmedReply}`,
         });
       }
 
-      res.json({ success: true, inquiry: updated });
+      res.json({ success: true, inquiry: updated, replyEmailSent });
     } catch {
       res.status(500).json({ success: false, error: 'Failed to update support inquiry.' });
     }

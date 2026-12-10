@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import crypto from 'node:crypto';
 import request from 'supertest';
 
 type JsonRecord = Record<string, unknown>;
@@ -739,12 +740,15 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     const lectInquiryId = String(lectSubmit.body.inquiry?.id || '');
     expect(lectInquiryId).toBeTruthy();
 
-    // 3. Non-admin lecturer sync must NOT expose other users' Admin Inbox inquiries
+    // 3. Non-admin lecturer sync must NOT expose other users' Support Desk tickets, while returning only own mySupportInquiries
     const lectSyncBefore = await request(app)
       .get('/api/dashboard/sync')
       .set('Authorization', `Bearer ${lectToken}`);
     expect(lectSyncBefore.status).toBe(200);
     expect(lectSyncBefore.body.supportInquiries).toEqual([]);
+    const myTicketsBefore = lectSyncBefore.body.mySupportInquiries as Array<{ id: string; senderUserId?: string }>;
+    expect(myTicketsBefore.length).toBe(1);
+    expect(myTicketsBefore[0].id).toBe(lectInquiryId);
 
     // Non-admin cannot modify Admin Inbox
     const nonAdminPatch = await request(app)
@@ -794,6 +798,143 @@ describe('Smart QR Attendance API Security & Attendance Flows', () => {
     expect(remaining.length).toBe(1);
     expect(remaining[0].senderName).toBe('ALICE TAN');
     expect(remaining[0].status).toBe('open');
+  });
+
+  it('supports Direct email -> Dashboard webhook authentication, HTML sanitization, deduplication, and Svix verification', async () => {
+    const origInboundSecret = process.env.SUPPORT_INBOUND_SECRET;
+    const origResendWebhookSecret = process.env.RESEND_WEBHOOK_SECRET;
+    delete process.env.SUPPORT_INBOUND_SECRET;
+    delete process.env.RESEND_WEBHOOK_SECRET;
+
+    try {
+      const app = createApiApp();
+      const { cookieHeader: adminCookie } = await setupAdminAndGetCookie(app);
+
+      // Default supportEmail exposed on public config & updateable by admin
+      const pubRes = await request(app).get('/api/config/public');
+      expect(pubRes.status).toBe(200);
+      expect(pubRes.body.supportEmail).toBe('support@smartattend.plus');
+
+      const badEmailCfg = await request(app)
+        .patch('/api/admin/config')
+        .set('Cookie', adminCookie)
+        .set('X-Requested-With', 'SmartAttendance')
+        .send({ supportEmail: 'not-an-email' });
+      expect(badEmailCfg.status).toBe(400);
+
+      const goodEmailCfg = await request(app)
+        .patch('/api/admin/config')
+        .set('Cookie', adminCookie)
+        .set('X-Requested-With', 'SmartAttendance')
+        .send({ supportEmail: 'helpdesk@smartattend.plus' });
+      expect(goodEmailCfg.status).toBe(200);
+      expect(goodEmailCfg.body.updates.supportEmail).toBe('helpdesk@smartattend.plus');
+
+      // 1. Fails closed (503) when inbound webhook secrets are unset
+      const unconfigured = await request(app)
+        .post('/api/support/inbound-email')
+        .send({ from: 'alice@example.edu', subject: 'Hello', text: 'Need help' });
+      expect(unconfigured.status).toBe(503);
+
+      // 2. Rejects wrong/missing webhook secret once configured
+      process.env.SUPPORT_INBOUND_SECRET = 'super-secret-inbound-webhook-key';
+      const missingAuth = await request(app)
+        .post('/api/support/inbound-email')
+        .send({ from: 'alice@example.edu', subject: 'Hello', text: 'Need help' });
+      expect(missingAuth.status).toBe(401);
+
+      const wrongAuth = await request(app)
+        .post('/api/support/inbound-email')
+        .set('x-support-webhook-secret', 'wrong-secret')
+        .send({ from: 'alice@example.edu', subject: 'Hello', text: 'Need help' });
+      expect(wrongAuth.status).toBe(401);
+
+      // 3. Valid direct email creates a sanitized Support Desk ticket & strips HTML/scripts + CRLF
+      const validDirect = await request(app)
+        .post('/api/support/inbound-email')
+        .set('x-support-webhook-secret', 'super-secret-inbound-webhook-key')
+        .send({
+          from: 'Lim Wei Jie <weijie.lim@example.edu>',
+          to: 'helpdesk@smartattend.plus',
+          messageId: '<msg-001@example.edu>',
+          subject: 'QR issue\r\nBcc: attacker@evil.com',
+          html: '<p>Hello Support,</p><script>alert(1)</script><p>Cannot verify <b>GPS</b> on campus.</p>',
+        });
+      expect(validDirect.status).toBe(201);
+      expect(validDirect.body.success).toBe(true);
+      expect(validDirect.body.inquiry.source).toBe('direct_email');
+      const createdId = String(validDirect.body.inquiry.id);
+
+      // Deduplicate retried webhook with the same messageId
+      const duplicateDirect = await request(app)
+        .post('/api/support/inbound-email')
+        .set('x-support-webhook-secret', 'super-secret-inbound-webhook-key')
+        .send({
+          from: 'Lim Wei Jie <weijie.lim@example.edu>',
+          to: 'helpdesk@smartattend.plus',
+          messageId: '<msg-001@example.edu>',
+          subject: 'QR issue',
+          text: 'Duplicate retry',
+        });
+      expect(duplicateDirect.status).toBe(200);
+      expect(duplicateDirect.body.duplicate).toBe(true);
+      expect(duplicateDirect.body.inquiry.id).toBe(createdId);
+
+      // 4. Resend Svix webhook signature validation works for email.received events
+      const rawKey = Buffer.from('resend-test-hmac-key-32-bytes-ok').toString('base64');
+      process.env.RESEND_WEBHOOK_SECRET = `whsec_${rawKey}`;
+      const resendPayload = JSON.stringify({
+        type: 'email.received',
+        data: {
+          email_id: 're_email_987654321',
+          from: 'Dr. Farah <farah@example.edu>',
+          to: ['helpdesk@smartattend.plus'],
+          subject: 'Account activation question',
+          text: 'Please advise on lecturer PIN activation.',
+        },
+      });
+      const svixId = 'msg_svix_test_1';
+      const svixTs = String(Math.floor(Date.now() / 1000));
+      const svixSig = crypto
+        .createHmac('sha256', Buffer.from(rawKey, 'base64'))
+        .update(`${svixId}.${svixTs}.${resendPayload}`)
+        .digest('base64');
+
+      const resendWebhook = await request(app)
+        .post('/api/support/inbound-email')
+        .set('Content-Type', 'application/json')
+        .set('svix-id', svixId)
+        .set('svix-timestamp', svixTs)
+        .set('svix-signature', `v1,${svixSig}`)
+        .send(resendPayload);
+      expect(resendWebhook.status).toBe(201);
+      expect(resendWebhook.body.inquiry.source).toBe('direct_email');
+
+      // Verify Admin Support Desk sees both tickets safely sanitized
+      const adminSync = await request(app).get('/api/dashboard/sync').set('Cookie', adminCookie);
+      expect(adminSync.status).toBe(200);
+      const tickets = adminSync.body.supportInquiries as Array<{
+        id: string;
+        source?: string;
+        senderEmail?: string;
+        subject: string;
+        message: string;
+        ownerId?: string;
+      }>;
+      expect(tickets.length).toBe(2);
+      const firstTicket = tickets.find((t) => t.id === createdId)!;
+      expect(firstTicket.source).toBe('direct_email');
+      expect(firstTicket.senderEmail).toBe('weijie.lim@example.edu');
+      expect(firstTicket.subject).not.toContain('\n');
+      expect(firstTicket.message).not.toContain('<script>');
+      expect(firstTicket.message).toContain('Cannot verify GPS on campus.');
+      expect(firstTicket.ownerId).toBe('admin');
+    } finally {
+      if (origInboundSecret === undefined) delete process.env.SUPPORT_INBOUND_SECRET;
+      else process.env.SUPPORT_INBOUND_SECRET = origInboundSecret;
+      if (origResendWebhookSecret === undefined) delete process.env.RESEND_WEBHOOK_SECRET;
+      else process.env.RESEND_WEBHOOK_SECRET = origResendWebhookSecret;
+    }
   });
 
   it('prevents cross-course QR grant spoofing, shared-name roster/history leaks, and bulk courseId injection', async () => {

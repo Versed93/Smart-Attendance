@@ -81,6 +81,7 @@ interface StudentViewProps {
   onSwitchToTeacher?: () => void;
   onClearActiveScan?: () => void;
   onSessionScanned?: (session: { courseName?: string; courseId?: string; week?: string; checkinToken?: string }) => void;
+  supportEmail?: string;
   onSubmitSupportInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
 }
 
@@ -125,6 +126,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
   onSwitchToTeacher,
   onClearActiveScan,
   onSessionScanned,
+  supportEmail = 'support@smartattend.plus',
   onSubmitSupportInquiry,
 }) => {
   const [name, setName] = useState('');
@@ -1200,7 +1202,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                   <div className="text-center sm:text-left">
                       <p className="text-xs font-bold text-gray-800">Support &amp; Inquiries</p>
                       <p className="text-[10px] text-gray-500 font-medium mt-0.5">
-                          Send comments or QR questions directly to the Admin Inbox.
+                          Submit a ticket or email <span className="font-semibold text-indigo-700">{supportEmail}</span> directly.
                       </p>
                   </div>
                   <button
@@ -1226,6 +1228,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                 defaultRole="student"
                 defaultName={name.trim()}
                 defaultContact={studentId.trim()}
+                supportEmail={supportEmail}
                 onSubmitInquiry={onSubmitSupportInquiry}
               />
           </div>
@@ -1541,7 +1544,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
             onClick={() => setShowSupportModal(true)}
             className="w-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold py-3 rounded-xl transition-all uppercase tracking-widest text-[11px]"
           >
-            Report Issue to Admin Inbox
+            Report Issue to Support Desk
           </button>
         </div>
 
@@ -1551,6 +1554,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
           defaultRole="student"
           defaultName={name.trim()}
           defaultContact={studentId.trim()}
+          supportEmail={supportEmail}
           onSubmitInquiry={onSubmitSupportInquiry}
         />
       </div>

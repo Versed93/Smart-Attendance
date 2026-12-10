@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import type { SupportInquiryCategory } from '../types';
+import type { SupportInquiry, SupportInquiryCategory } from '../types';
+import { formatDateTimeDDMMYYYY } from '../utils/dateFormat';
 import { CheckCircleIcon } from './icons/CheckCircleIcon';
 import { XMarkIcon } from './icons/XMarkIcon';
 
@@ -24,6 +25,9 @@ interface SupportInquiryModalProps {
   defaultRole?: 'student' | 'lecturer' | 'visitor';
   defaultName?: string;
   defaultContact?: string;
+  supportEmail?: string;
+  myTickets?: SupportInquiry[];
+  showMyTicketsTab?: boolean;
   onSubmitInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
 }
 
@@ -41,8 +45,12 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
   defaultRole = 'visitor',
   defaultName = '',
   defaultContact = '',
+  supportEmail = 'support@smartattend.plus',
+  myTickets = [],
+  showMyTicketsTab = false,
   onSubmitInquiry,
 }) => {
+  const [activeTab, setActiveTab] = useState<'new' | 'tickets'>('new');
   const [senderName, setSenderName] = useState(defaultName);
   const [senderContact, setSenderContact] = useState(defaultContact);
   const [category, setCategory] = useState<SupportInquiryCategory>('general');
@@ -55,8 +63,12 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
     message: string;
   } | null>(null);
 
+  const officialEmail = supportEmail.trim() || 'support@smartattend.plus';
+  const canViewMyTickets = showMyTicketsTab || myTickets.length > 0;
+
   useEffect(() => {
     if (!isOpen) return;
+    setActiveTab('new');
     setSenderName(defaultName);
     setSenderContact(defaultContact);
     setCategory('general');
@@ -94,7 +106,7 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
       return {
         success: true,
         referenceCode: data?.inquiry?.referenceCode,
-        message: data?.message || 'Your message has been delivered to the Admin Inbox.',
+        message: data?.message || `Your inquiry has been received by Support Desk (${officialEmail}).`,
       };
     } catch {
       return {
@@ -142,8 +154,10 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
         return;
       }
       setSubmittedReceipt({
-        referenceCode: res.referenceCode || 'SUP-INBOX',
-        message: res.message || 'Your message has been delivered directly to the Admin Inbox.',
+        referenceCode: res.referenceCode || 'SUP-DESK',
+        message:
+          res.message ||
+          `Your request has been logged in our Support Desk (${officialEmail}).`,
       });
     } finally {
       setIsSubmitting(false);
@@ -158,19 +172,26 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
       aria-labelledby="support-inquiry-modal-title"
     >
       <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl p-5 sm:p-7 relative flex flex-col max-h-[92vh] overflow-y-auto">
-        <div className="flex items-start justify-between gap-3 mb-5">
+        <div className="flex items-start justify-between gap-3 mb-4">
           <div>
-            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 rounded-full mb-2">
-              Direct to Admin Inbox
-            </span>
+            <p className="text-[10px] font-bold uppercase tracking-widest text-indigo-700 mb-1">
+              Official Support Desk
+            </p>
             <h2
               id="support-inquiry-modal-title"
               className="text-xl sm:text-2xl font-bold text-gray-900 tracking-tight"
             >
               Support &amp; Inquiries
             </h2>
-            <p className="text-xs font-medium text-gray-500 mt-1">
-              Send comments, attendance questions, or technical inquiries directly to the Admin Inbox without opening an email app.
+            <p className="text-xs font-medium text-gray-500 mt-1 leading-relaxed">
+              Submit a ticket below or email{' '}
+              <a
+                href={`mailto:${officialEmail}`}
+                className="font-bold text-indigo-600 hover:underline"
+              >
+                {officialEmail}
+              </a>{' '}
+              directly — every request routes straight to our Support dashboard.
             </p>
           </div>
           <button
@@ -183,20 +204,113 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
           </button>
         </div>
 
-        {submittedReceipt ? (
+        {canViewMyTickets && (
+          <div className="flex items-center gap-1.5 bg-gray-100 p-1 rounded-xl mb-4">
+            <button
+              type="button"
+              onClick={() => setActiveTab('new')}
+              className={`flex-1 py-2 px-3 rounded-lg text-[11px] font-bold uppercase tracking-wider transition-all ${
+                activeTab === 'new'
+                  ? 'bg-white text-gray-900 shadow-sm'
+                  : 'text-gray-500 hover:text-gray-800'
+              }`}
+            >
+              New Request
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('tickets')}
+              className={`flex-1 py-2 px-3 rounded-lg text-[11px] font-bold uppercase tracking-wider transition-all ${
+                activeTab === 'tickets'
+                  ? 'bg-white text-gray-900 shadow-sm'
+                  : 'text-gray-500 hover:text-gray-800'
+              }`}
+            >
+              My Tickets ({myTickets.length})
+            </button>
+          </div>
+        )}
+
+        {activeTab === 'tickets' && canViewMyTickets ? (
+          <div className="space-y-3">
+            {myTickets.length === 0 ? (
+              <div className="bg-gray-50 border border-gray-100 rounded-2xl p-6 text-center space-y-1.5">
+                <p className="text-xs font-bold text-gray-700">No support tickets submitted yet</p>
+                <p className="text-[11px] text-gray-500">
+                  Tickets sent from this account or from your registered email to {officialEmail} will appear here.
+                </p>
+              </div>
+            ) : (
+              myTickets.map((ticket) => (
+                <div
+                  key={ticket.id}
+                  className="rounded-2xl border border-gray-200 bg-gray-50/70 p-4 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-md">
+                        {ticket.referenceCode}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                          ticket.status === 'resolved'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {ticket.status}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-semibold text-gray-400 tabular-nums">
+                      {formatDateTimeDDMMYYYY(ticket.createdAt)}
+                    </span>
+                  </div>
+                  <h4 className="text-xs font-bold text-gray-900">{ticket.subject}</h4>
+                  <p className="text-xs text-gray-600 whitespace-pre-wrap leading-relaxed">
+                    {ticket.message}
+                  </p>
+                  {ticket.adminReply && (
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider text-emerald-800">
+                        <span>Support Reply</span>
+                        {ticket.repliedAt && (
+                          <span className="tabular-nums opacity-75">
+                            {formatDateTimeDDMMYYYY(ticket.repliedAt)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs font-semibold text-emerald-950 whitespace-pre-wrap">
+                        {ticket.adminReply}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+            <div className="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-5 py-2.5 rounded-xl bg-gray-900 hover:bg-black text-white text-xs font-bold uppercase tracking-wider transition-all"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : submittedReceipt ? (
           <div className="py-4 text-center space-y-5">
             <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-2xl flex items-center justify-center mx-auto">
               <CheckCircleIcon className="w-10 h-10" />
             </div>
             <div className="space-y-1.5">
-              <h3 className="text-lg font-bold text-gray-900">Delivered to Admin Inbox</h3>
+              <h3 className="text-lg font-bold text-gray-900">Ticket Logged in Support Desk</h3>
               <p className="text-xs font-medium text-gray-600 leading-relaxed max-w-sm mx-auto">
                 {submittedReceipt.message}
               </p>
             </div>
             <div className="bg-gray-50 border border-gray-200 rounded-2xl p-4 inline-block min-w-[220px]">
               <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">
-                Reference Code
+                Ticket Reference
               </p>
               <p className="text-lg font-mono font-black text-indigo-700 tracking-wider mt-1">
                 {submittedReceipt.referenceCode}
@@ -263,13 +377,13 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
               </div>
               <div>
                 <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1.5 ml-1">
-                  Email or Student / Staff ID
+                  Email (for reply updates) or ID
                 </label>
                 <input
                   type="text"
                   value={senderContact}
                   onChange={(e) => setSenderContact(e.target.value)}
-                  placeholder="Optional follow-up contact"
+                  placeholder="name@university.edu or Student ID"
                   maxLength={140}
                   className="w-full rounded-xl border-2 border-gray-100 bg-gray-50 px-3.5 py-2.5 text-xs font-semibold text-gray-900 outline-none focus:bg-white focus:border-indigo-500 transition-all"
                 />
@@ -287,7 +401,7 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
                   setSubject(e.target.value);
                   setErrorMessage('');
                 }}
-                placeholder="Brief summary of your comment or question"
+                placeholder="Brief summary of your question or issue"
                 maxLength={140}
                 required
                 className="w-full rounded-xl border-2 border-gray-100 bg-gray-50 px-3.5 py-2.5 text-xs font-semibold text-gray-900 outline-none focus:bg-white focus:border-indigo-500 transition-all"
@@ -297,7 +411,7 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
             <div>
               <div className="flex items-center justify-between mb-1.5 ml-1">
                 <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest">
-                  Comment / Inquiry
+                  Message Details
                 </label>
                 <span className="text-[10px] font-semibold text-gray-400 tabular-nums">
                   {message.length}/2000
@@ -309,7 +423,7 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
                   setMessage(e.target.value);
                   setErrorMessage('');
                 }}
-                placeholder="Write your question, issue details, or comment for the Administrator..."
+                placeholder={`Describe your inquiry or email ${officialEmail} directly...`}
                 maxLength={2000}
                 rows={4}
                 required
@@ -339,7 +453,7 @@ export const SupportInquiryModal: React.FC<SupportInquiryModalProps> = ({
                 disabled={isSubmitting}
                 className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold uppercase tracking-wider shadow-sm transition-all flex items-center gap-2"
               >
-                {isSubmitting ? 'Sending...' : 'Send to Admin Inbox'}
+                {isSubmitting ? 'Sending...' : 'Submit Ticket'}
               </button>
             </div>
           </form>

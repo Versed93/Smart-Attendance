@@ -91,11 +91,19 @@ export type SupportInquiryCategory =
   | 'qr_attendance'
   | 'feedback';
 
+export type SupportInquirySource = 'web_form' | 'direct_email';
+
 export interface SupportInquiry {
   id: string;
   referenceCode: string;
+  source?: SupportInquirySource;
   senderName: string;
   senderContact: string;
+  senderEmail?: string;
+  recipientEmail?: string;
+  inboundMessageId?: string;
+  emailReceiptSent?: boolean;
+  replyEmailSent?: boolean;
   senderRole: 'student' | 'lecturer' | 'admin' | 'visitor';
   senderUserId?: string;
   senderUsername?: string;

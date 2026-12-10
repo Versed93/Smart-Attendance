@@ -298,6 +298,7 @@ const MainApp: React.FC = () => {
   const [adminEmail, setAdminEmail] = useState<string>(() =>
     initialDemoSnapshot ? 'demo-admin@university.edu' : ''
   );
+  const [supportEmail, setSupportEmail] = useState<string>('support@smartattend.plus');
   const [firebaseDatabaseUrl, setFirebaseDatabaseUrl] = useState<string>(() =>
     initialDemoSnapshot ? 'Isolated Demo Sandbox (No Live DB Writes)' : ''
   );
@@ -326,6 +327,11 @@ const MainApp: React.FC = () => {
   );
   const [supportInquiries, setSupportInquiries] = useState<SupportInquiry[]>(() =>
     initialDemoSnapshot ? initialDemoSnapshot.supportInquiries : []
+  );
+  const [mySupportInquiries, setMySupportInquiries] = useState<SupportInquiry[]>(() =>
+    initialDemoSnapshot
+      ? initialDemoSnapshot.supportInquiries.filter((i) => i.senderUserId === 'admin' || i.ownerId === 'admin')
+      : []
   );
   const [activationNotice, setActivationNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(() =>
     testEmailParam === 'verified'
@@ -432,6 +438,7 @@ const MainApp: React.FC = () => {
     setAdminNotifications([]);
     setUserNotifications([]);
     setSupportInquiries([]);
+    setMySupportInquiries([]);
     setAttendanceList([]);
     setCourses([]);
     setActiveCourse('');
@@ -444,6 +451,7 @@ const MainApp: React.FC = () => {
     setScriptSecretFromEnv(false);
     setIsSheetScriptConfigured(false);
     setAdminEmail('');
+    setSupportEmail('support@smartattend.plus');
     setFirebaseDatabaseUrl('');
     setAirtableConfigured(false);
     setAirtableFromEnv(false);
@@ -497,12 +505,16 @@ const MainApp: React.FC = () => {
     setAdminNotifications(snap.adminNotifications);
     setUserNotifications(snap.userNotifications);
     setSupportInquiries(snap.supportInquiries);
+    setMySupportInquiries(
+      snap.supportInquiries.filter((i) => i.senderUserId === 'admin' || i.ownerId === 'admin')
+    );
     setIntegrationType('google_sheets');
     setScriptUrl('https://script.google.com/macros/s/DEMO_SANDBOX_MODE/exec');
     setIsSheetScriptConfigured(true);
     setScriptSecret('');
     setScriptSecretConfigured(true);
     setAdminEmail('demo-admin@university.edu');
+    setSupportEmail('support@smartattend.plus');
     setView('teacher');
     setIsKioskMode(false);
     setDemoNotice('Demo sandbox reset to initial sample data.');
@@ -591,6 +603,9 @@ const MainApp: React.FC = () => {
           const data = await cfgRes.json();
           if (!cancelled && data) {
             setNeedsAdminSetup(Boolean(data.needsAdminSetup));
+            if (typeof data.supportEmail === 'string' && data.supportEmail.trim()) {
+              setSupportEmail(data.supportEmail.trim());
+            }
             if (
               data.integrationType === 'google_sheets' ||
               data.integrationType === 'airtable' ||
@@ -698,6 +713,9 @@ const MainApp: React.FC = () => {
           if (typeof data.config.adminEmail === 'string') {
             setAdminEmail(data.config.adminEmail);
           }
+          if (typeof data.config.supportEmail === 'string' && data.config.supportEmail.trim()) {
+            setSupportEmail(data.config.supportEmail.trim());
+          }
           if (typeof data.config.airtableConfigured === 'boolean') {
             setAirtableConfigured(data.config.airtableConfigured);
           }
@@ -716,6 +734,9 @@ const MainApp: React.FC = () => {
           setScriptSecretFromEnv(false);
           setFirebaseDatabaseUrl('');
           setAdminEmail('');
+          if (typeof data.config.supportEmail === 'string' && data.config.supportEmail.trim()) {
+            setSupportEmail(data.config.supportEmail.trim());
+          }
           setAirtableConfigured(false);
           setAirtableFromEnv(false);
           setAirtableBaseId('');
@@ -805,6 +826,9 @@ const MainApp: React.FC = () => {
       }
       if (Array.isArray(data.supportInquiries)) {
         setSupportInquiries(data.supportInquiries);
+      }
+      if (Array.isArray(data.mySupportInquiries)) {
+        setMySupportInquiries(data.mySupportInquiries);
       }
     } catch {
       // Ignore transient network errors
@@ -1440,6 +1464,30 @@ const MainApp: React.FC = () => {
       body: JSON.stringify({ adminEmail: trimmed }),
     }).catch(() => { /* ignore */ });
   }, [apiFetch]);
+
+  const handleSupportEmailChange = useCallback(async (email: string): Promise<{ success: boolean; supportEmail?: string; error?: string }> => {
+    const trimmed = email.trim().toLowerCase() || 'support@smartattend.plus';
+    if (isDemoMode) {
+      setSupportEmail(trimmed);
+      setDemoNotice(`Demo Sandbox: Support email updated to ${trimmed}.`);
+      return { success: true, supportEmail: trimmed };
+    }
+    try {
+      const res = await apiFetch('/api/admin/config', {
+        method: 'PATCH',
+        body: JSON.stringify({ supportEmail: trimmed }),
+      });
+      const data = await readJsonSafe<{ success?: boolean; error?: string; updates?: { supportEmail?: string } }>(res);
+      if (!res.ok || !data?.success) {
+        return { success: false, error: data?.error || 'Could not update support email.' };
+      }
+      const nextEmail = data.updates?.supportEmail || trimmed;
+      setSupportEmail(nextEmail);
+      return { success: true, supportEmail: nextEmail };
+    } catch {
+      return { success: false, error: 'Network error updating support email.' };
+    }
+  }, [apiFetch, isDemoMode]);
 
   const handleSaveAirtableConfig = useCallback(async (params: {
     airtableToken?: string;
@@ -2396,14 +2444,21 @@ const MainApp: React.FC = () => {
   const handleSubmitSupportInquiry = useCallback(async (
     payload: SubmitSupportInquiryPayload
   ): Promise<SubmitSupportInquiryResult> => {
+    const officialEmail = supportEmail.trim() || 'support@smartattend.plus';
     if (isDemoMode) {
       const now = Date.now();
       const refCode = `SUP-${Math.random().toString(16).slice(2, 8).toUpperCase()}`;
+      const contactTrim = payload.senderContact.trim();
+      const looksLikeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactTrim);
       const newInquiry: SupportInquiry = {
         id: `demo_inq_${now}`,
+        ownerId: isAuthenticatedRef.current && currentUserId ? currentUserId : 'admin',
         referenceCode: refCode,
+        source: 'web_form',
         senderName: payload.senderName.trim(),
-        senderContact: payload.senderContact.trim(),
+        senderContact: contactTrim,
+        ...(looksLikeEmail ? { senderEmail: contactTrim.toLowerCase(), emailReceiptSent: true } : {}),
+        recipientEmail: officialEmail,
         senderRole: isAuthenticatedRef.current
           ? currentUserRole
           : payload.senderRole,
@@ -2418,11 +2473,14 @@ const MainApp: React.FC = () => {
         updatedAt: now,
       };
       setSupportInquiries(prev => [newInquiry, ...prev]);
-      setDemoNotice(`Demo Sandbox: Inquiry ${refCode} delivered to Admin Inbox.`);
+      if (isAuthenticatedRef.current) {
+        setMySupportInquiries(prev => [newInquiry, ...prev]);
+      }
+      setDemoNotice(`Demo Sandbox: Ticket ${refCode} logged in Support Desk (${officialEmail}).`);
       return {
         success: true,
         referenceCode: refCode,
-        message: `Your inquiry (${refCode}) has been delivered to the Admin Inbox (Demo Sandbox).`,
+        message: `Your inquiry (${refCode}) has been received by Support Desk (${officialEmail}) (Demo Sandbox).`,
       };
     }
 
@@ -2455,13 +2513,13 @@ const MainApp: React.FC = () => {
           message: data?.message || data?.error || 'Could not submit inquiry right now.',
         };
       }
-      if (isAuthenticatedRef.current && currentUserRole === 'admin') {
+      if (isAuthenticatedRef.current) {
         void syncAllCloudState();
       }
       return {
         success: true,
         referenceCode: data.inquiry?.referenceCode,
-        message: data.message || 'Your message has been delivered to the Admin Inbox.',
+        message: data.message || `Your inquiry has been received by Support Desk (${officialEmail}).`,
       };
     } catch {
       return {
@@ -2469,38 +2527,71 @@ const MainApp: React.FC = () => {
         message: 'Network error while sending your message. Please try again.',
       };
     }
-  }, [apiFetch, currentAdminName, currentUserId, currentUserRole, isDemoMode, syncAllCloudState]);
+  }, [apiFetch, currentAdminName, currentUserId, currentUserRole, isDemoMode, supportEmail, syncAllCloudState]);
+
+  const handleSimulateInboundEmail = useCallback(() => {
+    if (!isDemoMode) return;
+    const now = Date.now();
+    const refCode = `SUP-${Math.random().toString(16).slice(2, 8).toUpperCase()}`;
+    const officialEmail = supportEmail.trim() || 'support@smartattend.plus';
+    const sampleEmailTicket: SupportInquiry = {
+      id: `demo_inq_email_${now}`,
+      ownerId: 'admin',
+      referenceCode: refCode,
+      source: 'direct_email',
+      senderName: 'Nadia Farhana',
+      senderContact: 'nadia.farhana@student.university.edu',
+      senderEmail: 'nadia.farhana@student.university.edu',
+      recipientEmail: officialEmail,
+      emailReceiptSent: true,
+      senderRole: 'visitor',
+      category: 'qr_attendance',
+      subject: 'Unable to submit CS204 attendance after switching Wi-Fi',
+      message:
+        `Hi Support,\n\nI emailed ${officialEmail} directly from my university account. My QR scan expired while walking into the lecture hall. Could you verify if my check-in went through?`,
+      status: 'open',
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setSupportInquiries(prev => [sampleEmailTicket, ...prev]);
+    setDemoNotice(`Demo Sandbox: Direct email ${refCode} received at ${officialEmail} -> Support Desk.`);
+  }, [isDemoMode, supportEmail]);
 
   const handleUpdateSupportInquiry = useCallback(async (
     inquiryId: string,
     patch: { read?: boolean; status?: 'open' | 'resolved'; adminReply?: string }
-  ): Promise<{ success: boolean; error?: string }> => {
+  ): Promise<{ success: boolean; error?: string; replyEmailSent?: boolean }> => {
     const now = Date.now();
     if (isDemoMode) {
       let repliedTarget: SupportInquiry | null = null;
-      setSupportInquiries(prev =>
-        prev.map(item => {
-          if (item.id !== inquiryId) return item;
-          const cleanReply = typeof patch.adminReply === 'string' ? patch.adminReply.trim() : undefined;
-          const updated: SupportInquiry = {
-            ...item,
-            read: typeof patch.read === 'boolean' ? patch.read : true,
-            status: cleanReply ? 'resolved' : (patch.status || item.status),
-            updatedAt: now,
-            ...(cleanReply
-              ? {
-                  adminReply: cleanReply,
-                  repliedAt: now,
-                  repliedBy: currentAdminName || 'admin',
-                }
-              : {}),
-          };
-          if (cleanReply && item.senderUserId) {
-            repliedTarget = updated;
-          }
-          return updated;
-        })
-      );
+      const applyPatch = (item: SupportInquiry): SupportInquiry => {
+        if (item.id !== inquiryId) return item;
+        const cleanReply = typeof patch.adminReply === 'string' ? patch.adminReply.trim() : undefined;
+        const hasEmailTarget = Boolean(
+          item.senderEmail || (item.senderContact && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.senderContact))
+        );
+        const updated: SupportInquiry = {
+          ...item,
+          read: typeof patch.read === 'boolean' ? patch.read : true,
+          status: cleanReply ? 'resolved' : (patch.status || item.status),
+          updatedAt: now,
+          ...(cleanReply
+            ? {
+                adminReply: cleanReply,
+                repliedAt: now,
+                repliedBy: currentAdminName || 'admin',
+                replyEmailSent: hasEmailTarget,
+              }
+            : {}),
+        };
+        if (cleanReply && item.senderUserId) {
+          repliedTarget = updated;
+        }
+        return updated;
+      };
+      setSupportInquiries(prev => prev.map(applyPatch));
+      setMySupportInquiries(prev => prev.map(applyPatch));
       if (repliedTarget) {
         const target = repliedTarget as SupportInquiry;
         setUserNotifications(prev => [
@@ -2508,7 +2599,7 @@ const MainApp: React.FC = () => {
             id: `demo_unotif_reply_${now}`,
             userId: target.senderUserId || currentUserId || 'admin',
             type: 'support_reply',
-            title: `Admin Reply (${target.referenceCode})`,
+            title: `Support Desk Reply (${target.referenceCode})`,
             message: `Re: "${target.subject}" — ${target.adminReply}`,
             createdAt: now,
             read: false,
@@ -2516,7 +2607,7 @@ const MainApp: React.FC = () => {
           ...prev,
         ]);
       }
-      return { success: true };
+      return { success: true, replyEmailSent: Boolean((repliedTarget as SupportInquiry | null)?.replyEmailSent) };
     }
 
     try {
@@ -2527,13 +2618,15 @@ const MainApp: React.FC = () => {
       const data = await readJsonSafe<{
         success?: boolean;
         inquiry?: SupportInquiry;
+        replyEmailSent?: boolean;
         error?: string;
       }>(res);
       if (!res.ok || !data?.success || !data.inquiry) {
         return { success: false, error: data?.error || 'Failed to update inquiry.' };
       }
       setSupportInquiries(prev => prev.map(item => (item.id === inquiryId ? data.inquiry! : item)));
-      return { success: true };
+      setMySupportInquiries(prev => prev.map(item => (item.id === inquiryId ? data.inquiry! : item)));
+      return { success: true, replyEmailSent: Boolean(data.replyEmailSent) };
     } catch {
       return { success: false, error: 'Network error updating support inquiry.' };
     }
@@ -2541,6 +2634,7 @@ const MainApp: React.FC = () => {
 
   const handleDeleteSupportInquiry = useCallback(async (inquiryId: string) => {
     setSupportInquiries(prev => prev.filter(item => item.id !== inquiryId));
+    setMySupportInquiries(prev => prev.filter(item => item.id !== inquiryId));
     if (isDemoMode) return;
     await apiFetch(`/api/admin/support-inquiries/${encodeURIComponent(inquiryId)}`, {
       method: 'DELETE',
@@ -2549,6 +2643,7 @@ const MainApp: React.FC = () => {
 
   const handleClearResolvedSupportInquiries = useCallback(async () => {
     setSupportInquiries(prev => prev.filter(item => item.status !== 'resolved'));
+    setMySupportInquiries(prev => prev.filter(item => item.status !== 'resolved'));
     if (isDemoMode) return;
     await apiFetch('/api/admin/support-inquiries?scope=resolved', {
       method: 'DELETE',
@@ -3350,7 +3445,11 @@ const MainApp: React.FC = () => {
               onClearUserNotifications={handleClearUserNotifications}
               onSendTestAdminEmail={sendTestAdminEmail}
               onRequestAccountDeletion={handleRequestAccountDeletion}
+              supportEmail={supportEmail}
+              onSupportEmailChange={handleSupportEmailChange}
               supportInquiries={supportInquiries}
+              mySupportInquiries={mySupportInquiries}
+              onSimulateInboundEmail={isDemoMode ? handleSimulateInboundEmail : undefined}
               onSubmitSupportInquiry={handleSubmitSupportInquiry}
               onUpdateSupportInquiry={handleUpdateSupportInquiry}
               onDeleteSupportInquiry={handleDeleteSupportInquiry}
@@ -3369,6 +3468,7 @@ const MainApp: React.FC = () => {
             onSetupAdmin={handleSetupAdmin}
             activationNotice={activationNotice}
             onDismissActivationNotice={() => setActivationNotice(null)}
+            supportEmail={supportEmail}
             onSubmitSupportInquiry={handleSubmitSupportInquiry}
           />
         )
@@ -3407,6 +3507,7 @@ const MainApp: React.FC = () => {
               onSessionScanned={handleSessionScanned}
               onClearActiveScan={clearInitialQrParams}
               onSwitchToTeacher={handleSwitchToTeacher}
+              supportEmail={supportEmail}
               onSubmitSupportInquiry={handleSubmitSupportInquiry}
             />
           </div>

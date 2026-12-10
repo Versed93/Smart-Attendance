@@ -186,12 +186,16 @@ interface TeacherViewProps {
   onClearUserNotifications?: () => Promise<void> | void;
   onSendTestAdminEmail?: (targetEmail?: string) => Promise<{ success: boolean; message: string }>;
   onRequestAccountDeletion?: (params: { usernameOrEmail: string; reason: string }) => Promise<{ success: boolean; message: string }>;
+  supportEmail?: string;
+  onSupportEmailChange?: (email: string) => Promise<{ success: boolean; supportEmail?: string; error?: string }>;
   supportInquiries?: SupportInquiry[];
+  mySupportInquiries?: SupportInquiry[];
+  onSimulateInboundEmail?: () => void;
   onSubmitSupportInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
   onUpdateSupportInquiry?: (
     inquiryId: string,
     patch: { read?: boolean; status?: 'open' | 'resolved'; adminReply?: string }
-  ) => Promise<{ success: boolean; error?: string }>;
+  ) => Promise<{ success: boolean; error?: string; replyEmailSent?: boolean }>;
   onDeleteSupportInquiry?: (inquiryId: string) => Promise<void> | void;
   onClearResolvedSupportInquiries?: () => Promise<void> | void;
   onIssueQrToken?: (params: {
@@ -296,7 +300,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onClearUserNotifications,
   onSendTestAdminEmail,
   onRequestAccountDeletion,
+  supportEmail = 'support@smartattend.plus',
+  onSupportEmailChange,
   supportInquiries = [],
+  mySupportInquiries = [],
+  onSimulateInboundEmail,
   onSubmitSupportInquiry,
   onUpdateSupportInquiry,
   onDeleteSupportInquiry,
@@ -346,6 +354,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [adminPanelTab, setAdminPanelTab] = useState<'activity' | 'users' | 'notifications'>('activity');
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [supportInboxFilter, setSupportInboxFilter] = useState<'all' | 'unread' | 'open' | 'resolved'>('all');
+  const [supportSourceFilter, setSupportSourceFilter] = useState<'all' | 'direct_email' | 'web_form'>('all');
+  const [showInboundSetup, setShowInboundSetup] = useState(false);
+  const [supportEmailInput, setSupportEmailInput] = useState(supportEmail);
+  const [isSavingSupportEmail, setIsSavingSupportEmail] = useState(false);
+  const [copiedWebhookUrl, setCopiedWebhookUrl] = useState(false);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [replyingInquiryId, setReplyingInquiryId] = useState<string | null>(null);
   const unreadSupportInquiries = useMemo(
@@ -367,8 +380,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const adminAttentionCount =
     pendingUsersCount + unreadAdminNotifications.length;
   const openAdminInbox = useCallback(() => {
+    setSupportEmailInput(supportEmail);
     setShowAdminInboxModal(true);
-  }, []);
+  }, [supportEmail]);
   const [adminEmailInput, setAdminEmailInput] = useState(adminEmail);
   const [isTestingAdminEmail, setIsTestingAdminEmail] = useState(false);
   const [adminEmailTestStatus, setAdminEmailTestStatus] = useState<{ success: boolean; message: string } | null>(null);
@@ -2226,13 +2240,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                     setShowSupportModal(true);
                   }
                 }}
-                aria-label={isAdmin ? 'Open Admin Inbox' : 'Support & Inquiries'}
+                aria-label={isAdmin ? 'Open Support Desk' : 'Support & Inquiries'}
                 className={`relative flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-xl border-2 transition-all shrink-0 active:scale-90 ${
                   isAdmin && unreadSupportInquiries.length > 0
                     ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
                     : 'border-gray-100 bg-gray-50 text-gray-500 hover:bg-gray-100'
                 }`}
-                title={isAdmin ? 'Open Admin Inbox' : 'Support & Inquiries'}
+                title={isAdmin ? 'Support Desk' : 'Support & Inquiries'}
               >
                 <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z" />
@@ -3500,12 +3514,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                       <div className="bg-indigo-50/50 p-4 sm:p-5 rounded-3xl border border-indigo-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div className="space-y-1">
                           <span className="text-xs font-bold text-gray-900 block">
-                            {isAdmin ? 'Admin Support Inbox' : 'Message the Administrator'}
+                            {isAdmin ? `Support Desk (${supportEmail})` : `Contact Support (${supportEmail})`}
                           </span>
                           <span className="text-[11px] font-medium text-gray-600 block">
                             {isAdmin
-                              ? `${openSupportInquiriesCount} open inquiry (${unreadSupportInquiries.length} unread) waiting in your Admin Support Inbox.`
-                              : 'Send feedback, attendance questions, or technical inquiries directly to the Admin Inbox instead of sending an email.'}
+                              ? `${openSupportInquiriesCount} open ticket (${unreadSupportInquiries.length} unread). Emails sent to ${supportEmail} and app inquiries route here.`
+                              : `Submit a support ticket or email ${supportEmail} directly, and view replies under My Tickets.`}
                           </span>
                         </div>
                         <button
@@ -3520,7 +3534,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                           }}
                           className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all active:scale-95 whitespace-nowrap shrink-0"
                         >
-                          {isAdmin ? 'Open Admin Inbox' : 'Open Support & Inquiries'}
+                          {isAdmin ? 'Open Support Desk' : 'Open Support & Tickets'}
                         </button>
                       </div>
                     </div>
@@ -6100,13 +6114,21 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           technical: 'Technical Issue',
           feedback: 'Comment / Feedback',
         };
+        const directEmailCount = supportInquiries.filter((i) => i.source === 'direct_email').length;
+        const webFormCount = supportInquiries.filter((i) => i.source !== 'direct_email').length;
         const filteredInquiries = supportInquiries.filter((item) => {
+          if (supportSourceFilter === 'direct_email' && item.source !== 'direct_email') return false;
+          if (supportSourceFilter === 'web_form' && item.source === 'direct_email') return false;
           if (supportInboxFilter === 'unread') return !item.read;
           if (supportInboxFilter === 'open') return item.status === 'open';
           if (supportInboxFilter === 'resolved') return item.status === 'resolved';
           return true;
         });
         const resolvedCount = supportInquiries.filter((i) => i.status === 'resolved').length;
+        const webhookEndpointUrl =
+          typeof window !== 'undefined'
+            ? `${toPublicAppBaseUrl(window.location.origin)}/api/support/inbound-email`
+            : '/api/support/inbound-email';
 
         return (
           <div
@@ -6124,39 +6146,126 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   <div className="flex items-center gap-3 sm:gap-4 min-w-0">
                     <div className="w-10 h-10 bg-indigo-600 text-white rounded-xl flex items-center justify-center shadow-lg shrink-0">
                       <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" aria-hidden="true">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z" />
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75" />
                       </svg>
                     </div>
                     <div className="min-w-0">
-                      <h2 id="admin-inbox-modal-title" className="text-lg sm:text-2xl font-bold text-gray-900 tracking-tight">
-                        Admin Support Inbox
-                      </h2>
-                      <div className="flex items-center gap-1.5 flex-wrap mt-1">
-                        <span className="text-[10px] bg-gray-100 text-gray-700 font-bold px-2 py-0.5 rounded-full border border-gray-200">
-                          {supportInquiries.length} Total
-                        </span>
-                        {unreadSupportInquiries.length > 0 && (
-                          <span className="text-[10px] bg-indigo-50 text-indigo-700 font-bold px-2 py-0.5 rounded-full border border-indigo-200">
-                            {unreadSupportInquiries.length} Unread
-                          </span>
-                        )}
-                        {openSupportInquiriesCount > 0 && (
-                          <span className="text-[10px] bg-amber-50 text-amber-700 font-bold px-2 py-0.5 rounded-full border border-amber-200">
-                            {openSupportInquiriesCount} Open
-                          </span>
-                        )}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 id="admin-inbox-modal-title" className="text-lg sm:text-2xl font-bold text-gray-900 tracking-tight">
+                          Support Desk
+                        </h2>
+                        <a
+                          href={`mailto:${supportEmail}`}
+                          className="text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-0.5 rounded-lg transition-colors"
+                        >
+                          {supportEmail}
+                        </a>
                       </div>
+                      <p className="text-[11px] font-medium text-gray-500 mt-1">
+                        Direct Email &rarr; Dashboard &middot; {supportInquiries.length} Total &middot; {openSupportInquiriesCount} Open &middot; {unreadSupportInquiries.length} Unread
+                      </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowAdminInboxModal(false)}
-                    aria-label="Close Admin Support Inbox"
-                    className="w-10 h-10 bg-white border border-gray-200 text-gray-400 hover:text-gray-900 transition-all rounded-full flex items-center justify-center active:scale-90 shrink-0"
-                  >
-                    <XCircleIcon className="w-6 h-6" />
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowInboundSetup((v) => !v)}
+                      className={`px-3 py-2 rounded-xl text-[10px] font-bold uppercase tracking-wider border transition-all ${
+                        showInboundSetup
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      Email Routing
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminInboxModal(false)}
+                      aria-label="Close Support Desk"
+                      className="w-10 h-10 bg-white border border-gray-200 text-gray-400 hover:text-gray-900 transition-all rounded-full flex items-center justify-center active:scale-90 shrink-0"
+                    >
+                      <XCircleIcon className="w-6 h-6" />
+                    </button>
+                  </div>
                 </div>
+
+                {showInboundSetup && (
+                  <div className="bg-white border border-indigo-100 rounded-2xl p-4 space-y-3 shadow-sm">
+                    <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2.5">
+                      <div className="flex-1 min-w-0">
+                        <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1">
+                          Official Support Address (displayed across app &amp; reply-to)
+                        </label>
+                        <input
+                          type="email"
+                          value={supportEmailInput}
+                          onChange={(e) => setSupportEmailInput(e.target.value)}
+                          placeholder="support@smartattend.plus"
+                          className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-xs font-bold text-gray-900 outline-none focus:bg-white focus:border-indigo-500"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSavingSupportEmail}
+                        onClick={async () => {
+                          if (!onSupportEmailChange) return;
+                          setIsSavingSupportEmail(true);
+                          try {
+                            const res = await onSupportEmailChange(supportEmailInput);
+                            if (res.success) {
+                              setSupportEmailInput(res.supportEmail || supportEmailInput);
+                              showToast('success', `Official support address set to ${res.supportEmail || supportEmailInput}.`);
+                            } else {
+                              showToast('error', res.error || 'Could not update support address.');
+                            }
+                          } finally {
+                            setIsSavingSupportEmail(false);
+                          }
+                        }}
+                        className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[10px] font-bold uppercase tracking-wider shrink-0 transition-all"
+                      >
+                        {isSavingSupportEmail ? 'Saving...' : 'Save Address'}
+                      </button>
+                    </div>
+
+                    <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 space-y-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-gray-600">
+                          Inbound Webhook Endpoint (POST)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {isDemoSandbox && onSimulateInboundEmail && (
+                            <button
+                              type="button"
+                              onClick={onSimulateInboundEmail}
+                              className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-bold uppercase tracking-wider transition-all"
+                            >
+                              Simulate Email
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(webhookEndpointUrl).then(() => {
+                                setCopiedWebhookUrl(true);
+                                setTimeout(() => setCopiedWebhookUrl(false), 1800);
+                              });
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 text-[10px] font-bold uppercase tracking-wider transition-all"
+                          >
+                            {copiedWebhookUrl ? 'Copied!' : 'Copy URL'}
+                          </button>
+                        </div>
+                      </div>
+                      <code className="block text-[11px] font-mono text-gray-800 break-all bg-white border border-gray-200 rounded-lg px-2.5 py-1.5">
+                        {webhookEndpointUrl}
+                      </code>
+                      <p className="text-[11px] text-gray-500 leading-relaxed">
+                        Connect <strong className="text-gray-700">Resend Inbound</strong> (<code>email.received</code> + <code>RESEND_WEBHOOK_SECRET</code>) or a <strong className="text-gray-700">Cloudflare Email Worker</strong> (sending header <code>x-support-webhook-secret</code> matching server env <code>SUPPORT_INBOUND_SECRET</code>) so emails sent directly to <strong className="text-gray-700">{supportEmail}</strong> create tickets here automatically.
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -6179,6 +6288,25 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                         {tab.label}
                       </button>
                     ))}
+                    <span className="h-4 w-[1px] bg-gray-200 mx-1 hidden sm:inline-block" aria-hidden="true" />
+                    {([
+                      { key: 'all', label: 'All Channels' },
+                      { key: 'direct_email', label: `Direct Email (${directEmailCount})` },
+                      { key: 'web_form', label: `Web Form (${webFormCount})` },
+                    ] as const).map((src) => (
+                      <button
+                        key={src.key}
+                        type="button"
+                        onClick={() => setSupportSourceFilter(src.key)}
+                        className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-all ${
+                          supportSourceFilter === src.key
+                            ? 'bg-gray-900 text-white border-gray-900'
+                            : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        {src.label}
+                      </button>
+                    ))}
                   </div>
                   {resolvedCount > 0 && (
                     <button
@@ -6196,14 +6324,18 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 {filteredInquiries.length === 0 ? (
                   <div className="bg-gray-50 rounded-2xl p-6 text-center text-xs font-bold text-gray-400">
                     {supportInquiries.length === 0
-                      ? 'No support comments or inquiries in the Admin Inbox yet.'
-                      : `No ${supportInboxFilter} inquiries found.`}
+                      ? `No support tickets yet. Emails to ${supportEmail} and web inquiries appear here.`
+                      : `No matching ${supportInboxFilter} inquiries found.`}
                   </div>
                 ) : (
                   <div className="space-y-3">
                     {filteredInquiries.map((inq) => {
                       const draftValue = replyDrafts[inq.id] ?? '';
                       const isSendingReply = replyingInquiryId === inq.id;
+                      const isDirectEmail = inq.source === 'direct_email';
+                      const hasEmailContact = Boolean(
+                        inq.senderEmail || (inq.senderContact && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inq.senderContact))
+                      );
                       return (
                         <div
                           key={inq.id}
@@ -6221,6 +6353,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                 {!inq.read && <span className="w-2 h-2 rounded-full bg-indigo-600 shrink-0"></span>}
                                 <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-md">
                                   {inq.referenceCode}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                                    isDirectEmail
+                                      ? 'bg-sky-100 text-sky-800'
+                                      : 'bg-gray-100 text-gray-700'
+                                  }`}
+                                >
+                                  {isDirectEmail ? 'Direct Email' : 'Web Form'}
                                 </span>
                                 <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-gray-100 text-gray-700">
                                   {CATEGORY_LABELS[inq.category] || 'General'}
@@ -6242,7 +6383,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                               <p className="text-[11px] font-semibold text-gray-600">
                                 From <span className="text-gray-900 font-bold">{inq.senderName}</span>
                                 {inq.senderUsername ? ` (@${inq.senderUsername})` : ''}
-                                {inq.senderContact ? ` · Contact: ${inq.senderContact}` : ''}
+                                {inq.senderContact ? ` · ${inq.senderContact}` : ''}
+                                {inq.recipientEmail ? ` · To ${inq.recipientEmail}` : ''}
                                 {' · '}
                                 <span className="text-gray-400 tabular-nums">
                                   {formatDateTimeDDMMYYYY(inq.createdAt)}
@@ -6288,8 +6430,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
                           {inq.adminReply && (
                             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 space-y-1">
-                              <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-emerald-800 uppercase tracking-wider">
-                                <span>Admin Reply {inq.repliedBy ? `by ${inq.repliedBy}` : ''}</span>
+                              <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-emerald-800 uppercase tracking-wider flex-wrap">
+                                <span>
+                                  Support Reply {inq.repliedBy ? `by ${inq.repliedBy}` : ''}
+                                  {inq.replyEmailSent ? ' · Emailed to sender' : ''}
+                                </span>
                                 {inq.repliedAt && (
                                   <span className="tabular-nums opacity-75">
                                     {formatDateTimeDDMMYYYY(inq.repliedAt)}
@@ -6311,9 +6456,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                   setReplyDrafts((prev) => ({ ...prev, [inq.id]: e.target.value }))
                                 }
                                 placeholder={
-                                  inq.senderUserId
-                                    ? 'Write an admin reply (notifies user in System Notifications)...'
-                                    : 'Add admin resolution note / reply...'
+                                  hasEmailContact && inq.senderUserId
+                                    ? 'Write a reply (emails sender & notifies in-app)...'
+                                    : hasEmailContact
+                                      ? `Write a reply (emails ${inq.senderEmail || inq.senderContact} from ${supportEmail})...`
+                                      : inq.senderUserId
+                                        ? 'Write a reply (notifies user in My Tickets & notifications)...'
+                                        : 'Add resolution note / reply...'
                                 }
                                 maxLength={1500}
                                 className="flex-1 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-800 outline-none focus:border-indigo-500"
@@ -6333,7 +6482,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                     });
                                     if (res.success) {
                                       setReplyDrafts((prev) => ({ ...prev, [inq.id]: '' }));
-                                      showToast('success', `Updated ${inq.referenceCode} in Admin Inbox.`);
+                                      showToast(
+                                        'success',
+                                        res.replyEmailSent
+                                          ? `Replied to ${inq.referenceCode} and emailed sender.`
+                                          : `Saved reply for ${inq.referenceCode} in Support Desk.`
+                                      );
                                     } else {
                                       showToast('error', res.error || 'Could not save reply.');
                                     }
@@ -6363,6 +6517,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         onClose={() => setShowSupportModal(false)}
         defaultRole="lecturer"
         defaultName={currentAdminName}
+        supportEmail={supportEmail}
+        myTickets={mySupportInquiries}
+        showMyTicketsTab={!isAdmin}
         onSubmitInquiry={onSubmitSupportInquiry}
       />
 

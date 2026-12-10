@@ -43,6 +43,7 @@ interface LoginViewProps {
   onSetupAdmin?: (params: { email: string; password: string }) => Promise<{ success: boolean; message?: string }>;
   activationNotice?: { type: 'success' | 'error'; message: string } | null;
   onDismissActivationNotice?: () => void;
+  supportEmail?: string;
   onSubmitSupportInquiry?: (payload: SubmitSupportInquiryPayload) => Promise<SubmitSupportInquiryResult>;
 }
 
@@ -56,6 +57,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onSetupAdmin,
   activationNotice,
   onDismissActivationNotice,
+  supportEmail = 'support@smartattend.plus',
   onSubmitSupportInquiry,
 }) => {
   const [mode, setMode] = useState<LoginMode>(() => (needsAdminSetup ? 'setup-admin' : 'signin'));
@@ -872,6 +874,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         defaultRole="lecturer"
         defaultName={username.trim()}
         defaultContact={email.trim()}
+        supportEmail={supportEmail}
         onSubmitInquiry={onSubmitSupportInquiry}
       />
     </div>
