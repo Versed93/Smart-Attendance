@@ -271,10 +271,9 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
             {pinRequired && (() => {
               const nowMs = currentTime.getTime();
               const flashRemaining = pinDisplayMode === 'flash' ? Math.ceil((pinVisibleUntil - nowMs) / 1000) : 0;
-              const isPinShown =
-                Boolean(classroomPin) &&
-                (pinDisplayMode === 'visible' || (pinDisplayMode === 'flash' && flashRemaining > 0));
-              if (isPinShown) {
+              const isDisplayRequested =
+                pinDisplayMode === 'visible' || (pinDisplayMode === 'flash' && flashRemaining > 0);
+              if (isDisplayRequested) {
                 return (
                   <span
                     className="font-mono font-black uppercase tracking-widest rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 leading-none tabular-nums"
@@ -283,7 +282,7 @@ export const ClassroomDisplay: React.FC<ClassroomDisplayProps> = ({
                       padding: isTinyHeight ? '4px 12px' : '7px 16px',
                     }}
                   >
-                    PIN: {classroomPin}{pinDisplayMode === 'flash' ? ` (${flashRemaining}s)` : ''}
+                    PIN: {classroomPin || '••••'}{pinDisplayMode === 'flash' ? ` (${flashRemaining}s)` : ''}
                   </span>
                 );
               }
@@ -523,6 +522,15 @@ export const StandaloneClassroomView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const mergeSyncPayload = (prev: ClassroomSyncPayload, incoming: ClassroomSyncPayload): ClassroomSyncPayload => ({
+      ...prev,
+      ...incoming,
+      qrToken: incoming.qrToken || prev.qrToken,
+      qrTokenIat: incoming.qrTokenIat ?? prev.qrTokenIat,
+      qrTokenExpiresAt: incoming.qrTokenExpiresAt ?? prev.qrTokenExpiresAt,
+      classroomPin: incoming.pinRequired === false ? '' : (incoming.classroomPin || prev.classroomPin),
+    });
+
     let channel: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
       channel = new BroadcastChannel(getClassroomChannelName());
@@ -533,7 +541,8 @@ export const StandaloneClassroomView: React.FC = () => {
             window.close();
             return;
           }
-          setSyncState(event.data.payload);
+          const incoming = event.data.payload;
+          setSyncState((prev) => mergeSyncPayload(prev, incoming));
         }
       };
       try {
@@ -552,7 +561,7 @@ export const StandaloneClassroomView: React.FC = () => {
             window.close();
             return;
           }
-          setSyncState(parsed);
+          setSyncState((prev) => mergeSyncPayload(prev, parsed));
         } catch {
           // Ignore invalid JSON
         }
